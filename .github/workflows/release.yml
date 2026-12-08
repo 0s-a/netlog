@@ -46,19 +46,18 @@ jobs:
           done
 
       - name: Install nfpm
-        uses: goreleaser/nfpm-action@v2
-        with:
-          version: latest
+        run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
 
       - name: Build .deb and .rpm packages
         env:
           VERSION: ${{ github.ref_name }}
         run: |
+          NFPM="$(go env GOPATH)/bin/nfpm"
           for arch in amd64 arm64; do
             export ARCH="${arch}"
             export BIN_DIR="dist/netlog-${VERSION}-linux-${arch}"
-            nfpm package --config .nfpm.yaml --packager deb --target dist/
-            nfpm package --config .nfpm.yaml --packager rpm --target dist/
+            "$NFPM" package --config .nfpm.yaml --packager deb --target dist/
+            "$NFPM" package --config .nfpm.yaml --packager rpm --target dist/
           done
           (cd dist && sha256sum netlog-*.tar.gz netlog*.deb netlog*.rpm > SHA256SUMS)
 
