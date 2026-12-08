@@ -1,0 +1,78 @@
+package collector_test
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/husam/netlog/internal/collector"
+)
+
+func TestProcResolver_ExeAndFallback(t *testing.T) {
+	now := time.Date(2026, 12, 8, 3, 0, 0, 0, time.UTC)
+	r := collector.NewProcResolverWithReader(128, time.Minute, func() time.Time { return now }, func(path string) (string, error) {
+		switch path {
+		case "/proc/100/exe":
+			return "/usr/lib/firefox/firefox", nil
+		case "/proc/101/exe":
+			return "/usr/bin/transmission-gtk (deleted)", nil
+		default:
+			return "", errors.New("enoent")
+		}
+	})
+
+	if got := r.Resolve(100, "Isolated Web Co"); got != "firefox" {
+		t.Fatalf("expected firefox, got %q", got)
+	}
+	if got := r.Resolve(101, "transmission-gt"); got != "transmission-gtk" {
+		t.Fatalf("expected transmission-gtk, got %q", got)
+	}
+	// Ephemeral process exited -> fallback to kernel comm.
+	if got := r.Resolve(999, "curl"); got != "curl" {
+		t.Fatalf("expected fallback comm curl, got %q", got)
+	}
+	// Kernel/unknown tgid=0 -> comm.
+	if got := r.Resolve(0, "kworker"); got != "kworker" {
+		t.Fatalf("expected kworker, got %q", got)
+	}
+}
+
+func TestProcResolver_CacheTTLExpiration(t *testing.T) {
+	now := time.Date(2026, 12, 8, 3, 0, 0, 0, time.UTC)
+	calls := 0
+	r := collector.NewProcResolverWithReader(128, time.Minute, func() time.Time { return now }, func(path string) (string, error) {
+		calls++
+		if calls == 1 {
+			return "/usr/bin/app1", nil
+		}
+		return "/usr/bin/app2", nil
+	})
+
+	if got := r.Resolve(42, "app1"); got != "app1" {
+		t.Fatalf("expected app1, got %q", got)
+	}
+	// Cached within TTL.
+	if got := r.Resolve(42, "app1"); got != "app1" || calls != 1 {
+		t.Fatalf("expected cached app1 with 1 call, got %q (calls=%d)", got, calls)
+	}
+	// Advance past TTL (simulating PID reuse).
+	now = now.Add(2 * time.Minute)
+	if got := r.Resolve(42, "app2"); got != "app2" || calls != 2 {
+		t.Fatalf("expected refreshed app2 after TTL, got %q (calls=%d)", got, calls)
+	}
+}
+
+func TestProcResolver_LiveSelfExe(t *testing.T) {
+	r := collector.NewProcResolver()
+	selfExe, err := os.Readlink("/proc/self/exe")
+	if err != nil {
+		t.Skipf("cannot read /proc/self/exe: %v", err)
+	}
+	want := filepath.Base(selfExe)
+	got := r.Resolve(uint32(os.Getpid()), "fallback")
+	if got != want {
+		t.Fatalf("expected %q, got %q", want, got)
+	}
+}

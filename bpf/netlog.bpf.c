@@ -1,0 +1,247 @@
+//go:build ignore
+
+#include "vmlinux.h"
+#include <bpf/bpf_helpers.h>
+#include <bpf/bpf_tracing.h>
+#include <bpf/bpf_core_read.h>
+#include <bpf/bpf_endian.h>
+
+char LICENSE[] SEC("license") = "Dual MIT/GPL";
+
+#define AF_INET  2
+#define AF_INET6 10
+
+// Configuration injected from user-space before LoadAndAssign.
+volatile const __u32 target_ifindex = 0; // 0 means all interfaces
+volatile const __u8  ignore_loopback = 1;
+volatile const __u8  ignore_lan_ipv4 = 1;
+volatile const __u8  ignore_lan_ipv6 = 1;
+
+struct traffic_key_t {
+	__u32 tgid;
+	__u32 ifindex;
+	__u8  comm[16];
+};
+
+struct traffic_val_t {
+	__u64 rx_bytes;
+	__u64 tx_bytes;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_HASH);
+	__uint(max_entries, 16384);
+	__type(key, struct traffic_key_t);
+	__type(value, struct traffic_val_t);
+} traffic_stats SEC(".maps");
+
+static __always_inline bool is_ignored_ipv4(__be32 addr_be) {
+	__u32 ip = bpf_ntohl(addr_be);
+	if (ip == 0) {
+		return false;
+	}
+	if (ignore_loopback && (ip >> 24) == 127) {
+		return true;
+	}
+	if (ignore_lan_ipv4) {
+		if ((ip >> 24) == 10) {
+			return true;
+		}
+		if ((ip & 0xFFF00000) == 0xAC100000) { // 172.16.0.0/12
+			return true;
+		}
+		if ((ip >> 16) == 0xC0A8) { // 192.168.0.0/16
+			return true;
+		}
+		if ((ip >> 16) == 0xA9FE) { // 169.254.0.0/16
+			return true;
+		}
+	}
+	return false;
+}
+
+static __always_inline bool is_ignored_ipv6(const struct in6_addr *addr6) {
+	__be32 w[4] = {};
+	if (bpf_probe_read_kernel(&w, sizeof(w), addr6) < 0) {
+		return false;
+	}
+
+	// IPv4-mapped IPv6 ::ffff:0:0/96
+	if (w[0] == 0 && w[1] == 0 && w[2] == bpf_htonl(0x0000ffff)) {
+		return is_ignored_ipv4(w[3]);
+	}
+
+	// ::1 loopback
+	if (ignore_loopback && w[0] == 0 && w[1] == 0 && w[2] == 0 && w[3] == bpf_htonl(1)) {
+		return true;
+	}
+
+	if (ignore_lan_ipv6) {
+		__u8 b0 = ((__u8 *)w)[0];
+		__u8 b1 = ((__u8 *)w)[1];
+		// fc00::/7 (ULA)
+		if ((b0 & 0xFE) == 0xFC) {
+			return true;
+		}
+		// fe80::/10 (Link-Local)
+		if (b0 == 0xFE && (b1 & 0xC0) == 0x80) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static __always_inline bool should_ignore_sock(struct sock *sk, struct msghdr *msg) {
+	__u16 family = BPF_CORE_READ(sk, __sk_common.skc_family);
+
+	if (family == AF_INET) {
+		__be32 daddr = BPF_CORE_READ(sk, __sk_common.skc_daddr);
+		if (daddr == 0 && msg != NULL) {
+			void *name = BPF_CORE_READ(msg, msg_name);
+			int namelen = BPF_CORE_READ(msg, msg_namelen);
+			if (name != NULL && namelen >= (int)sizeof(struct sockaddr_in)) {
+				struct sockaddr_in sin = {};
+				if (bpf_probe_read_kernel(&sin, sizeof(sin), name) == 0 && sin.sin_family == AF_INET) {
+					daddr = sin.sin_addr.s_addr;
+				}
+			}
+		}
+		return is_ignored_ipv4(daddr);
+	}
+
+	if (family == AF_INET6) {
+		struct in6_addr daddr6 = BPF_CORE_READ(sk, __sk_common.skc_v6_daddr);
+		// Check if v6_daddr is all zeros (unconnected UDP) and msg_name is provided
+		if (daddr6.in6_u.u6_addr32[0] == 0 && daddr6.in6_u.u6_addr32[1] == 0 &&
+		    daddr6.in6_u.u6_addr32[2] == 0 && daddr6.in6_u.u6_addr32[3] == 0 && msg != NULL) {
+			void *name = BPF_CORE_READ(msg, msg_name);
+			int namelen = BPF_CORE_READ(msg, msg_namelen);
+			if (name != NULL && namelen >= (int)sizeof(struct sockaddr_in6)) {
+				struct sockaddr_in6 sin6 = {};
+				if (bpf_probe_read_kernel(&sin6, sizeof(sin6), name) == 0 && sin6.sin6_family == AF_INET6) {
+					return is_ignored_ipv6(&sin6.sin6_addr);
+				}
+			}
+		}
+		return is_ignored_ipv6(&daddr6);
+	}
+
+	return true;
+}
+
+static __always_inline __u32 resolve_ifindex(struct sock *sk, struct sk_buff *skb) {
+	if (skb != NULL) {
+		int skb_iif = BPF_CORE_READ(skb, skb_iif);
+		if (skb_iif > 0) {
+			return (__u32)skb_iif;
+		}
+		struct net_device *skb_dev = BPF_CORE_READ(skb, dev);
+		if (skb_dev != NULL) {
+			int idx = BPF_CORE_READ(skb_dev, ifindex);
+			if (idx > 0) {
+				return (__u32)idx;
+			}
+		}
+	}
+
+	int bound_if = BPF_CORE_READ(sk, __sk_common.skc_bound_dev_if);
+	if (bound_if > 0) {
+		return (__u32)bound_if;
+	}
+
+	struct dst_entry *dst = BPF_CORE_READ(sk, sk_dst_cache);
+	if (dst != NULL) {
+		struct net_device *dev = BPF_CORE_READ(dst, dev);
+		if (dev != NULL) {
+			int idx = BPF_CORE_READ(dev, ifindex);
+			if (idx > 0) {
+				return (__u32)idx;
+			}
+		}
+	}
+	return 0;
+}
+
+static __always_inline void record_traffic(struct sock *sk, struct sk_buff *skb, struct msghdr *msg, __u64 bytes, bool is_tx) {
+	if (bytes == 0 || sk == NULL) {
+		return;
+	}
+	if (should_ignore_sock(sk, msg)) {
+		return;
+	}
+
+	__u32 ifidx = resolve_ifindex(sk, skb);
+	if (target_ifindex != 0 && ifidx != target_ifindex) {
+		return;
+	}
+
+	struct traffic_key_t key = {};
+	key.tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
+	key.ifindex = ifidx;
+
+	struct task_struct *task = (struct task_struct *)bpf_get_current_task_btf();
+	struct task_struct *leader = BPF_CORE_READ(task, group_leader);
+	if (leader != NULL) {
+		BPF_CORE_READ_STR_INTO(&key.comm, leader, comm);
+	} else {
+		bpf_get_current_comm(&key.comm, sizeof(key.comm));
+	}
+
+	struct traffic_val_t *val = bpf_map_lookup_elem(&traffic_stats, &key);
+	if (val != NULL) {
+		if (is_tx) {
+			val->tx_bytes += bytes;
+		} else {
+			val->rx_bytes += bytes;
+		}
+		return;
+	}
+
+	struct traffic_val_t init = {};
+	if (is_tx) {
+		init.tx_bytes = bytes;
+	} else {
+		init.rx_bytes = bytes;
+	}
+	bpf_map_update_elem(&traffic_stats, &key, &init, BPF_NOEXIST);
+}
+
+SEC("fexit/tcp_sendmsg")
+int BPF_PROG(fexit_tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t size, int ret) {
+	if (ret > 0) {
+		record_traffic(sk, NULL, msg, (__u64)ret, true);
+	}
+	return 0;
+}
+
+SEC("fentry/tcp_cleanup_rbuf")
+int BPF_PROG(fentry_tcp_cleanup_rbuf, struct sock *sk, int copied) {
+	if (copied > 0) {
+		record_traffic(sk, NULL, NULL, (__u64)copied, false);
+	}
+	return 0;
+}
+
+SEC("fexit/udp_sendmsg")
+int BPF_PROG(fexit_udp_sendmsg, struct sock *sk, struct msghdr *msg, size_t len, int ret) {
+	if (ret > 0) {
+		record_traffic(sk, NULL, msg, (__u64)ret, true);
+	}
+	return 0;
+}
+
+SEC("fexit/udpv6_sendmsg")
+int BPF_PROG(fexit_udpv6_sendmsg, struct sock *sk, struct msghdr *msg, size_t len, int ret) {
+	if (ret > 0) {
+		record_traffic(sk, NULL, msg, (__u64)ret, true);
+	}
+	return 0;
+}
+
+SEC("fentry/skb_consume_udp")
+int BPF_PROG(fentry_skb_consume_udp, struct sock *sk, struct sk_buff *skb, int len) {
+	if (len > 0) {
+		record_traffic(sk, skb, NULL, (__u64)len, false);
+	}
+	return 0;
+}

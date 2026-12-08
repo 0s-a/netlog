@@ -1,0 +1,24 @@
+# Binaries & build artifacts
+/bin/
+*.exe
+*.test
+*.out
+
+# Generated eBPF files (keep headers/vmlinux.h tracked or regenerate via make vmlinux)
+bpf/*_bpfel.go
+bpf/*_bpfeb.go
+bpf/*_bpfel.o
+bpf/*_bpfeb.o
+
+# Local dev databases & runtime files
+*.db
+*.db-wal
+*.db-shm
+*.sock
+/tmp/
+
+# IDE / OS
+.vscode/
+.idea/
+*.swp
+*~

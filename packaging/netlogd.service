@@ -1,0 +1,27 @@
+[Unit]
+Description=netlog per-application network traffic accounting daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=netlog
+Group=netlog
+ExecStart=/usr/local/bin/netlogd --config /etc/netlog/config.toml
+Restart=on-failure
+RestartSec=5s
+AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_DAC_READ_SEARCH
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+ReadWritePaths=/var/lib/netlog
+StateDirectory=netlog
+StateDirectoryMode=0750
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,19 @@
+# netlog configuration (/etc/netlog/config.toml)
+
+[storage]
+db_path = "/var/lib/netlog/netlog.db"
+flush_interval_sec = 60
+retention_days = 180
+
+[network]
+# "all" or a specific interface name (e.g., "enp2s0", "wlp3s0", "eth0")
+interface = "all"
+ignore_loopback = true
+# Ignore RFC1918 & link-local IPv4 ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16)
+ignore_lan_ipv4 = true
+# Ignore IPv6 ULA (fc00::/7) and Link-Local (fe80::/10)
+ignore_lan_ipv6 = true
+
+[filtering]
+# Process/application names to exclude from tracking
+excluded_apps = []

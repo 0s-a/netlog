@@ -1,0 +1,2 @@
+d /var/lib/netlog 0750 netlog netlog -
+d /etc/netlog 0755 root netlog -

@@ -1,0 +1,278 @@
+package report
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"sort"
+	"time"
+)
+
+type AppUsage struct {
+	App        string `json:"app"`
+	RXBytes    uint64 `json:"rx_bytes"`
+	TXBytes    uint64 `json:"tx_bytes"`
+	TotalBytes uint64 `json:"total_bytes"`
+}
+
+type Totals struct {
+	RXBytes    uint64 `json:"rx_bytes"`
+	TXBytes    uint64 `json:"tx_bytes"`
+	TotalBytes uint64 `json:"total_bytes"`
+}
+
+type Period struct {
+	From time.Time `json:"from"`
+	To   time.Time `json:"to"`
+}
+
+type SummaryReport struct {
+	Period Period     `json:"period"`
+	Unit   string     `json:"unit"`
+	Total  Totals     `json:"total"`
+	Apps   []AppUsage `json:"apps"`
+}
+
+type TimelinePoint struct {
+	Timestamp  time.Time `json:"timestamp"`
+	RXBytes    uint64    `json:"rx_bytes"`
+	TXBytes    uint64    `json:"tx_bytes"`
+	TotalBytes uint64    `json:"total_bytes"`
+}
+
+type AppReport struct {
+	App     string          `json:"app"`
+	Period  Period          `json:"period"`
+	GroupBy string          `json:"group_by"`
+	Unit    string          `json:"unit"`
+	Total   Totals          `json:"total"`
+	Points  []TimelinePoint `json:"points"`
+}
+
+func startOfDay(t time.Time) time.Time {
+	loc := t.Location()
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, loc)
+}
+
+func endOfDay(t time.Time) time.Time {
+	loc := t.Location()
+	return time.Date(t.Year(), t.Month(), t.Day(), 23, 59, 59, 0, loc)
+}
+
+func TodayPeriod(now time.Time) Period {
+	loc := now.Location()
+	from := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
+	to := from.Add(24*time.Hour - time.Second)
+	return Period{From: from, To: to}
+}
+
+func DaysPeriod(now time.Time, days int) (Period, error) {
+	if days <= 0 {
+		return Period{}, fmt.Errorf("days must be positive, got %d", days)
+	}
+	from := startOfDay(now).AddDate(0, 0, -(days - 1))
+	to := endOfDay(now)
+	return Period{From: from, To: to}, nil
+}
+
+func MonthPeriod(ym string, loc *time.Location) (Period, error) {
+	parsed, err := time.ParseInLocation("2006-01", ym, loc)
+	if err != nil {
+		return Period{}, fmt.Errorf("invalid year-month format %q: %w", ym, err)
+	}
+	from := time.Date(parsed.Year(), parsed.Month(), 1, 0, 0, 0, 0, loc)
+	to := from.AddDate(0, 1, 0).Add(-time.Second)
+	return Period{From: from, To: to}, nil
+}
+
+func DateRangePeriod(fromStr, toStr string, loc *time.Location) (Period, error) {
+	fromT, err := time.ParseInLocation("2006-01-02", fromStr, loc)
+	if err != nil {
+		return Period{}, fmt.Errorf("invalid from date %q: %w", fromStr, err)
+	}
+	toT, err := time.ParseInLocation("2006-01-02", toStr, loc)
+	if err != nil {
+		return Period{}, fmt.Errorf("invalid to date %q: %w", toStr, err)
+	}
+	from := time.Date(fromT.Year(), fromT.Month(), fromT.Day(), 0, 0, 0, 0, loc)
+	to := time.Date(toT.Year(), toT.Month(), toT.Day(), 23, 59, 59, 0, loc)
+	if to.Before(from) {
+		return Period{}, fmt.Errorf("to date %s cannot be before from date %s", toStr, fromStr)
+	}
+	return Period{From: from, To: to}, nil
+}
+
+func QuerySummary(ctx context.Context, db *sql.DB, p Period, limit int) (SummaryReport, error) {
+	startTS := p.From.UTC().Truncate(time.Hour).Unix()
+	endTS := p.To.UTC().Truncate(time.Hour).Unix()
+
+	const daySec int64 = 86400
+	firstFullDay := (startTS / daySec) * daySec
+	if startTS%daySec != 0 {
+		firstFullDay += daySec
+	}
+	endDay := (endTS / daySec) * daySec
+	lastFullDay := endDay - daySec
+	if endTS >= endDay+daySec-3600 {
+		lastFullDay = endDay
+	}
+
+	var rows *sql.Rows
+	var err error
+	if firstFullDay <= lastFullDay {
+		// Use pre-aggregated daily rollups for full UTC days and hourly rows only at boundaries.
+		query := `
+			SELECT app_name, COALESCE(SUM(rx), 0), COALESCE(SUM(tx), 0)
+			FROM (
+				SELECT app_name, rx_bytes AS rx, tx_bytes AS tx
+				FROM traffic_daily
+				WHERE day_ts >= ? AND day_ts <= ?
+				UNION ALL
+				SELECT app_name, rx_bytes AS rx, tx_bytes AS tx
+				FROM traffic_hourly
+				WHERE (hour_ts >= ? AND hour_ts < ?) OR (hour_ts >= ? AND hour_ts <= ?)
+			)
+			GROUP BY app_name
+			ORDER BY (SUM(rx) + SUM(tx)) DESC, app_name ASC`
+		rows, err = db.QueryContext(ctx, query,
+			firstFullDay, lastFullDay,
+			startTS, firstFullDay,
+			lastFullDay+daySec, endTS,
+		)
+	} else {
+		query := `SELECT app_name, COALESCE(SUM(rx_bytes),0), COALESCE(SUM(tx_bytes),0) FROM traffic_hourly WHERE hour_ts >= ? AND hour_ts <= ? GROUP BY app_name ORDER BY (SUM(rx_bytes) + SUM(tx_bytes)) DESC, app_name ASC`
+		rows, err = db.QueryContext(ctx, query, startTS, endTS)
+	}
+	if err != nil {
+		return SummaryReport{}, err
+	}
+	defer rows.Close()
+
+	var apps []AppUsage
+	var totalRX, totalTX uint64
+
+	for rows.Next() {
+		var app string
+		var rx, tx uint64
+		if err := rows.Scan(&app, &rx, &tx); err != nil {
+			return SummaryReport{}, err
+		}
+		totalBytes := rx + tx
+		totalRX += rx
+		totalTX += tx
+		apps = append(apps, AppUsage{
+			App:        app,
+			RXBytes:    rx,
+			TXBytes:    tx,
+			TotalBytes: totalBytes,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return SummaryReport{}, err
+	}
+
+	if apps == nil {
+		apps = []AppUsage{}
+	}
+
+	truncatedApps := apps
+	if limit > 0 && len(truncatedApps) > limit {
+		truncatedApps = truncatedApps[:limit]
+	}
+
+	return SummaryReport{
+		Period: p,
+		Unit:   "bytes",
+		Total: Totals{
+			RXBytes:    totalRX,
+			TXBytes:    totalTX,
+			TotalBytes: totalRX + totalTX,
+		},
+		Apps: truncatedApps,
+	}, nil
+}
+
+func QueryApp(ctx context.Context, db *sql.DB, appName string, p Period, groupBy string) (AppReport, error) {
+	if groupBy != "hour" && groupBy != "day" {
+		return AppReport{}, fmt.Errorf("invalid groupBy %q: must be 'hour' or 'day'", groupBy)
+	}
+
+	startTS := p.From.UTC().Truncate(time.Hour).Unix()
+	endTS := p.To.UTC().Truncate(time.Hour).Unix()
+
+	query := `SELECT hour_ts, rx_bytes, tx_bytes FROM traffic_hourly WHERE app_name = ? AND hour_ts >= ? AND hour_ts <= ? ORDER BY hour_ts ASC`
+	rows, err := db.QueryContext(ctx, query, appName, startTS, endTS)
+	if err != nil {
+		return AppReport{}, err
+	}
+	defer rows.Close()
+
+	loc := p.From.Location()
+	type bucketKey struct {
+		sec int64
+	}
+	bucketMap := make(map[bucketKey]*TimelinePoint)
+	var bucketKeys []bucketKey
+
+	var totalRX, totalTX uint64
+
+	for rows.Next() {
+		var hourTS int64
+		var rx, tx uint64
+		if err := rows.Scan(&hourTS, &rx, &tx); err != nil {
+			return AppReport{}, err
+		}
+		totalRX += rx
+		totalTX += tx
+
+		t := time.Unix(hourTS, 0).In(loc)
+		var bTime time.Time
+		if groupBy == "hour" {
+			bTime = t
+		} else {
+			bTime = time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, loc)
+		}
+
+		bk := bucketKey{sec: bTime.Unix()}
+		pt, exists := bucketMap[bk]
+		if !exists {
+			pt = &TimelinePoint{
+				Timestamp: bTime,
+			}
+			bucketMap[bk] = pt
+			bucketKeys = append(bucketKeys, bk)
+		}
+		pt.RXBytes += rx
+		pt.TXBytes += tx
+		pt.TotalBytes = pt.RXBytes + pt.TXBytes
+	}
+	if err := rows.Err(); err != nil {
+		return AppReport{}, err
+	}
+
+	sort.Slice(bucketKeys, func(i, j int) bool {
+		return bucketKeys[i].sec < bucketKeys[j].sec
+	})
+
+	points := make([]TimelinePoint, 0, len(bucketKeys))
+	for _, bk := range bucketKeys {
+		points = append(points, *bucketMap[bk])
+	}
+
+	if points == nil {
+		points = []TimelinePoint{}
+	}
+
+	return AppReport{
+		App:     appName,
+		Period:  p,
+		GroupBy: groupBy,
+		Unit:    "bytes",
+		Total: Totals{
+			RXBytes:    totalRX,
+			TXBytes:    totalTX,
+			TotalBytes: totalRX + totalTX,
+		},
+		Points: points,
+	}, nil
+}

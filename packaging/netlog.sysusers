@@ -1,0 +1,1 @@
+u netlog - "netlog traffic accounting daemon" /var/lib/netlog /usr/sbin/nologin
