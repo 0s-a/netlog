@@ -28,7 +28,21 @@
 
 ---
 
-## Build & Test
+## Quick Install (Prebuilt Release)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/0s-a/netlog/main/packaging/install.sh | sudo bash
+```
+
+To uninstall (`--purge` also removes `/etc/netlog` and `/var/lib/netlog`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/0s-a/netlog/main/packaging/install.sh | sudo bash -s -- --uninstall
+```
+
+---
+
+## Build & Install from Source
 
 ```bash
 # Regenerate vmlinux.h (optional, already included for x86_64) & eBPF Go bindings
@@ -37,31 +51,15 @@ make generate
 # Build single CGO-free binaries: bin/netlogd and bin/netlog
 make build
 
+# Install binaries, systemd unit, and netlog group
+make install
+
 # Run unit tests & go vet
 make test
 make vet
 
 # Run live kernel eBPF & accuracy integration tests (requires sudo)
 make test-integration
-```
-
----
-
-## Systemd Installation
-
-```bash
-sudo install -m 0755 bin/netlogd /usr/local/bin/netlogd
-sudo install -m 0755 bin/netlog /usr/local/bin/netlog
-sudo install -Dm 0644 packaging/netlog.sysusers /etc/sysusers.d/netlog.conf
-sudo install -Dm 0644 packaging/netlog.tmpfiles /etc/tmpfiles.d/netlog.conf
-sudo systemd-sysusers
-sudo systemd-tmpfiles --create
-sudo install -d -m 0755 /etc/netlog
-sudo install -m 0644 packaging/config.toml.example /etc/netlog/config.toml
-sudo install -m 0644 packaging/netlogd.service /etc/systemd/system/netlogd.service
-sudo usermod -aG netlog "$USER"
-sudo systemctl daemon-reload
-sudo systemctl enable --now netlogd
 ```
 
 Log out and back in (or run `newgrp netlog`) to query without `sudo`.

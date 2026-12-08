@@ -2,7 +2,7 @@ CGO_ENABLED ?= 0
 GO ?= go
 BPFTOOL ?= $(shell command -v bpftool 2>/dev/null || echo /usr/sbin/bpftool)
 
-.PHONY: all vmlinux generate build test test-race test-integration vet clean
+.PHONY: all vmlinux generate build install uninstall test test-race test-integration vet clean
 
 all: build
 
@@ -17,6 +17,12 @@ build:
 	@mkdir -p bin
 	CGO_ENABLED=$(CGO_ENABLED) $(GO) build -trimpath -ldflags="-s -w" -o bin/netlogd ./cmd/netlogd
 	CGO_ENABLED=$(CGO_ENABLED) $(GO) build -trimpath -ldflags="-s -w" -o bin/netlog ./cmd/netlog
+
+install: build
+	sudo bash packaging/install.sh
+
+uninstall:
+	sudo bash packaging/install.sh --uninstall
 
 test:
 	CGO_ENABLED=$(CGO_ENABLED) $(GO) test ./...
