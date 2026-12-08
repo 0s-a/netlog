@@ -1,12 +1,39 @@
 # netlog
 
-**Lightweight, eBPF-powered per-application network traffic accounting for Linux.**
+[![CI](https://github.com/0s-a/netlog/actions/workflows/ci.yml/badge.svg)](https://github.com/0s-a/netlog/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/0s-a/netlog)](https://github.com/0s-a/netlog/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Linux eBPF CO-RE](https://img.shields.io/badge/Linux-5.8%2B%20eBPF%20CO--RE-orange)](https://ebpf.io/)
+
+**Lightweight, eBPF-powered per-application network traffic accounting for Linux (`amd64` & `arm64`).**
 
 `netlog` tracks historical TCP and UDP internet usage **per application** with minimal overhead. It consists of two decoupled components:
 - **`netlogd`**: A background daemon using **eBPF CO-RE** (`fentry`/`fexit` on kernel socket hooks) and **SQLite (`WAL`)** to aggregate per-app traffic in memory and flush periodically to disk.
 - **`netlog`**: A fast CLI tool for querying daily, historical, and per-application usage with `Table`, `JSON`, and `CSV` output.
 
 > للمواصفات والوثائق باللغة العربية: [PRD.md](PRD.md) · [REQUIREMENTS.md](REQUIREMENTS.md) · [SPEC.md](SPEC.md)
+
+```text
+$ netlog today
+APP              RX        TX       TOTAL
+firefox-esr      42.18 MB  3.12 MB  45.30 MB
+dockerd          12.40 MB  1.05 MB  13.45 MB
+curl              6.11 KB  1.99 KB   8.10 KB
+TOTAL            54.59 MB  4.17 MB  58.76 MB
+```
+
+---
+
+## Why `netlog`?
+
+| Feature | `netlog` | `vnstat` | `nethogs` |
+|---|---|---|---|
+| **Per-application breakdown** | Yes | No (interface only) | Yes |
+| **Historical storage (days/months)** | Yes (SQLite WAL) | Yes | No (lost on exit) |
+| **Catches short-lived commands (`curl`)** | Yes (kernel-space `comm`) | N/A | Often missed |
+| **Excludes LAN / Loopback** | Yes (IPv4 & IPv6) | No | Partial |
+| **JSON / CSV export** | Yes | Yes | No |
+| **Non-root CLI queries** | Yes (`netlog` group) | Yes | No (`sudo` required) |
 
 ---
 

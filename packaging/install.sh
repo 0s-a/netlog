@@ -128,12 +128,20 @@ do_install() {
     require_root
     check_kernel
 
-    local arch
-    arch="$(uname -m)"
-    if [ "$arch" != "x86_64" ]; then
-        echo "Error: prebuilt releases currently support x86_64 (found ${arch}); build from source instead." >&2
-        exit 1
-    fi
+    local arch raw_arch
+    raw_arch="$(uname -m)"
+    case "$raw_arch" in
+        x86_64|amd64)
+            arch="amd64"
+            ;;
+        aarch64|arm64)
+            arch="arm64"
+            ;;
+        *)
+            echo "Error: prebuilt releases support amd64 and arm64 (found ${raw_arch}); build from source instead." >&2
+            exit 1
+            ;;
+    esac
 
     local script_dir
     script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -165,16 +173,16 @@ do_install() {
     tmpdir="$(mktemp -d)"
     trap 'rm -rf "$tmpdir"' EXIT
 
-    local tarball="netlog-${VERSION}-linux-amd64.tar.gz"
+    local tarball="netlog-${VERSION}-linux-${arch}.tar.gz"
     local base_url="https://github.com/${REPO}/releases/download/${VERSION}"
 
-    echo "Downloading netlog ${VERSION}..."
+    echo "Downloading netlog ${VERSION} (${arch})..."
     curl -fsSL "${base_url}/${tarball}" -o "${tmpdir}/${tarball}"
     curl -fsSL "${base_url}/SHA256SUMS" -o "${tmpdir}/SHA256SUMS"
-    (cd "$tmpdir" && sha256sum -c SHA256SUMS)
+    (cd "$tmpdir" && grep " ${tarball}\$" SHA256SUMS | sha256sum -c -)
 
     tar -xzf "${tmpdir}/${tarball}" -C "$tmpdir"
-    local extracted="${tmpdir}/netlog-${VERSION}-linux-amd64"
+    local extracted="${tmpdir}/netlog-${VERSION}-linux-${arch}"
     install_from_dir "$extracted" "${extracted}/packaging"
 }
 

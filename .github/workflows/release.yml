@@ -1,0 +1,73 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install eBPF build toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm libbpf-dev
+
+      - name: Generate eBPF Go bindings (amd64 + arm64)
+        run: make generate
+
+      - name: Build release binaries
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          mkdir -p dist
+          for arch in amd64 arm64; do
+            mkdir -p "dist/netlog-${VERSION}-linux-${arch}/packaging"
+            CGO_ENABLED=0 GOARCH="${arch}" go build -trimpath \
+              -ldflags="-s -w -X main.Version=${VERSION}" \
+              -o "dist/netlog-${VERSION}-linux-${arch}/netlog" ./cmd/netlog
+            CGO_ENABLED=0 GOARCH="${arch}" go build -trimpath \
+              -ldflags="-s -w" \
+              -o "dist/netlog-${VERSION}-linux-${arch}/netlogd" ./cmd/netlogd
+            cp README.md LICENSE "dist/netlog-${VERSION}-linux-${arch}/"
+            cp packaging/config.toml.example packaging/netlogd.service packaging/netlog.sysusers packaging/netlog.tmpfiles packaging/install.sh \
+              "dist/netlog-${VERSION}-linux-${arch}/packaging/"
+            tar -C dist -czf "dist/netlog-${VERSION}-linux-${arch}.tar.gz" "netlog-${VERSION}-linux-${arch}"
+          done
+
+      - name: Install nfpm
+        uses: goreleaser/nfpm-action@v2
+        with:
+          version: latest
+
+      - name: Build .deb and .rpm packages
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          for arch in amd64 arm64; do
+            export ARCH="${arch}"
+            export BIN_DIR="dist/netlog-${VERSION}-linux-${arch}"
+            nfpm package --config .nfpm.yaml --packager deb --target dist/
+            nfpm package --config .nfpm.yaml --packager rpm --target dist/
+          done
+          (cd dist && sha256sum netlog-*.tar.gz netlog*.deb netlog*.rpm > SHA256SUMS)
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/netlog-*.tar.gz
+            dist/netlog*.deb
+            dist/netlog*.rpm
+            dist/SHA256SUMS

@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install eBPF build toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm libbpf-dev
+
+      - name: Generate eBPF Go bindings (amd64 + arm64)
+        run: make generate
+
+      - name: Vet and test
+        run: |
+          make vet
+          make test
+
+      - name: Build amd64 & arm64 binaries
+        run: |
+          make build
+          CGO_ENABLED=0 GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o bin/netlogd-arm64 ./cmd/netlogd
+          CGO_ENABLED=0 GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o bin/netlog-arm64 ./cmd/netlog
+
+      - name: Check installer script syntax
+        run: bash -n packaging/install.sh

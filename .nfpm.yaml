@@ -1,0 +1,41 @@
+name: "netlog"
+arch: "${ARCH}"
+platform: "linux"
+version: "${VERSION}"
+section: "net"
+priority: "optional"
+maintainer: "Husam <182557139+0s-a@users.noreply.github.com>"
+description: "Lightweight eBPF per-application network traffic accounting for Linux"
+homepage: "https://github.com/0s-a/netlog"
+license: "MIT"
+
+contents:
+  - src: "${BIN_DIR}/netlog"
+    dst: "/usr/local/bin/netlog"
+    file_info:
+      mode: 0755
+  - src: "${BIN_DIR}/netlogd"
+    dst: "/usr/local/bin/netlogd"
+    file_info:
+      mode: 0755
+  - src: "packaging/netlogd.service"
+    dst: "/etc/systemd/system/netlogd.service"
+    file_info:
+      mode: 0644
+  - src: "packaging/netlog.sysusers"
+    dst: "/etc/sysusers.d/netlog.conf"
+    file_info:
+      mode: 0644
+  - src: "packaging/netlog.tmpfiles"
+    dst: "/etc/tmpfiles.d/netlog.conf"
+    file_info:
+      mode: 0644
+  - src: "packaging/config.toml.example"
+    dst: "/etc/netlog/config.toml"
+    type: config|noreplace
+    file_info:
+      mode: 0644
+
+scripts:
+  postinstall: "packaging/scripts/postinstall.sh"
+  preremove: "packaging/scripts/preremove.sh"
