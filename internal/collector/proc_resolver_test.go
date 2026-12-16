@@ -98,3 +98,44 @@ func TestProcResolver_LiveSelfExe(t *testing.T) {
 		t.Fatalf("expected %q, got %q", want, got)
 	}
 }
+
+func TestProcResolver_AppGrouping(t *testing.T) {
+	// Non-existent tgid forces fallback to comm while exercising normalizeAppName.
+	const missingTGID = ^uint32(0) - 1
+
+	// Default grouping enabled
+	rDefault := collector.NewProcResolverWithConfig(true, nil)
+	if got := rDefault.Resolve(missingTGID, "Isolated Web Co"); got != "firefox" {
+		t.Fatalf("expected firefox for Isolated Web Co, got %q", got)
+	}
+	if got := rDefault.Resolve(missingTGID-1, "chrome_crashpad"); got != "chrome" {
+		t.Fatalf("expected chrome for chrome_crashpad, got %q", got)
+	}
+
+	// Custom prefix rules sorted deterministically (longest prefix wins)
+	rCustom := collector.NewProcResolverWithConfig(true, map[string]string{
+		"code*":        "vscode",
+		"code-helper*": "vscode-helper",
+		"Web Content":  "my-browser",
+	})
+	if got := rCustom.Resolve(missingTGID-2, "code-helper-gpu"); got != "vscode-helper" {
+		t.Fatalf("expected longest prefix match vscode-helper, got %q", got)
+	}
+	if got := rCustom.Resolve(missingTGID-3, "code-insiders"); got != "vscode" {
+		t.Fatalf("expected prefix match vscode, got %q", got)
+	}
+	if got := rCustom.Resolve(missingTGID-4, "Web Content"); got != "my-browser" {
+		t.Fatalf("expected custom override my-browser, got %q", got)
+	}
+
+	// Grouping disabled
+	rDisabled := collector.NewProcResolverWithConfig(false, map[string]string{
+		"code*": "vscode",
+	})
+	if got := rDisabled.Resolve(missingTGID-5, "Isolated Web Co"); got != "Isolated Web Co" {
+		t.Fatalf("expected ungrouped name when group_apps=false, got %q", got)
+	}
+	if got := rDisabled.Resolve(missingTGID-6, "code-insiders"); got != "code-insiders" {
+		t.Fatalf("expected ungrouped name when group_apps=false, got %q", got)
+	}
+}

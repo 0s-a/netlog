@@ -3,6 +3,7 @@ package report
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 )
@@ -99,5 +100,63 @@ func TestFormatSummaryAndApp(t *testing.T) {
 	emptyApp := AppReport{App: "appA", Period: p, GroupBy: "hour", Points: []TimelinePoint{}}
 	if err := WriteApp(&buf, emptyApp, "table", false); err != nil {
 		t.Fatalf("WriteApp empty table error: %v", err)
+	}
+}
+
+func TestWriteWithChart(t *testing.T) {
+	loc := time.UTC
+	p := Period{Start: time.Date(2026, 3, 30, 0, 0, 0, 0, loc), End: time.Date(2026, 3, 31, 0, 0, 0, 0, loc)}
+	summary := SummaryReport{
+		Period: p,
+		Unit:   "bytes",
+		Total:  Totals{RXBytes: 600, TXBytes: 400, TotalBytes: 1000},
+		Apps: []AppUsage{
+			{App: "firefox", RXBytes: 400, TXBytes: 200, TotalBytes: 600},
+			{App: "curl", RXBytes: 200, TXBytes: 200, TotalBytes: 400},
+		},
+	}
+
+	var buf bytes.Buffer
+	if err := WriteSummaryWithOptions(&buf, summary, "table", FormatOptions{Chart: true}); err != nil {
+		t.Fatalf("WriteSummaryWithOptions chart error: %v", err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "SHARE") || !strings.Contains(out, "60.0%") || !strings.Contains(out, "█") {
+		t.Fatalf("expected SHARE bar and percentage in summary chart output, got:\n%s", out)
+	}
+
+	// Zero-total summary must not divide by zero
+	buf.Reset()
+	zeroSummary := SummaryReport{
+		Period: p,
+		Unit:   "bytes",
+		Total:  Totals{},
+		Apps:   []AppUsage{{App: "idle", RXBytes: 0, TXBytes: 0, TotalBytes: 0}},
+	}
+	if err := WriteSummaryWithOptions(&buf, zeroSummary, "table", FormatOptions{Chart: true}); err != nil {
+		t.Fatalf("WriteSummaryWithOptions zero chart error: %v", err)
+	}
+	if !strings.Contains(buf.String(), "0.0%") {
+		t.Fatalf("expected 0.0%% for zero total, got:\n%s", buf.String())
+	}
+
+	appRep := AppReport{
+		App:     "firefox",
+		Period:  p,
+		GroupBy: "hour",
+		Unit:    "bytes",
+		Total:   Totals{RXBytes: 500, TXBytes: 500, TotalBytes: 1000},
+		Points: []TimelinePoint{
+			{Timestamp: time.Date(2026, 3, 30, 10, 0, 0, 0, loc), RXBytes: 500, TXBytes: 500, TotalBytes: 1000},
+			{Timestamp: time.Date(2026, 3, 30, 11, 0, 0, 0, loc), RXBytes: 0, TXBytes: 0, TotalBytes: 0},
+		},
+	}
+	buf.Reset()
+	if err := WriteAppWithOptions(&buf, appRep, "table", FormatOptions{Chart: true}); err != nil {
+		t.Fatalf("WriteAppWithOptions chart error: %v", err)
+	}
+	appOut := buf.String()
+	if !strings.Contains(appOut, "TREND") || !strings.Contains(appOut, "██████████") || !strings.Contains(appOut, "░░░░░░░░░░") {
+		t.Fatalf("expected TREND bars in app chart output, got:\n%s", appOut)
 	}
 }

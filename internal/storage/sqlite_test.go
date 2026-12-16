@@ -200,14 +200,15 @@ func TestUpsertBatch_SeparatesLANAndWAN(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SchemaVersion: %v", err)
 	}
-	if ver != 4 {
-		t.Fatalf("expected schema version 4, got %d", ver)
+	if ver != 5 {
+		t.Fatalf("expected schema version 5, got %d", ver)
 	}
 
 	hour := storage.HourBucket(time.Now().UTC())
 	err = store.UpsertBatch(ctx, []storage.TrafficRecord{
-		{HourTS: hour, AppName: "rsync", Iface: "eth0", IsLAN: false, RXBytes: 100, TXBytes: 50},
-		{HourTS: hour, AppName: "rsync", Iface: "eth0", IsLAN: true, RXBytes: 5000, TXBytes: 2500},
+		{HourTS: hour, AppName: "rsync", Iface: "eth0", IsLAN: false, Proto: "tcp", RXBytes: 100, TXBytes: 50},
+		{HourTS: hour, AppName: "rsync", Iface: "eth0", IsLAN: true, Proto: "tcp", RXBytes: 5000, TXBytes: 2500},
+		{HourTS: hour, AppName: "rsync", Iface: "eth0", IsLAN: false, Proto: "udp", RXBytes: 300, TXBytes: 100},
 	})
 	if err != nil {
 		t.Fatalf("UpsertBatch: %v", err)
@@ -217,7 +218,7 @@ func TestUpsertBatch_SeparatesLANAndWAN(t *testing.T) {
 	if err := store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM traffic_hourly WHERE app_name = 'rsync'`).Scan(&count); err != nil {
 		t.Fatalf("count rows: %v", err)
 	}
-	if count != 2 {
-		t.Fatalf("expected 2 separate rows (WAN and LAN), got %d", count)
+	if count != 3 {
+		t.Fatalf("expected 3 separate rows (WAN tcp, LAN tcp, WAN udp), got %d", count)
 	}
 }

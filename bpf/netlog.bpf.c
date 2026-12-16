@@ -22,11 +22,15 @@ volatile const __u8  track_lan = 0;
 #define SOCK_LAN    1
 #define SOCK_IGNORE 2
 
+#define PROTO_TCP 6
+#define PROTO_UDP 17
+
 struct traffic_key_t {
 	__u32 tgid;
 	__u32 ifindex;
 	__u8  is_lan;
-	__u8  pad[3];
+	__u8  proto;
+	__u8  pad[2];
 	__u8  comm[16];
 };
 
@@ -178,7 +182,7 @@ static __always_inline __u32 resolve_ifindex(struct sock *sk, struct sk_buff *sk
 	return 0;
 }
 
-static __always_inline void record_traffic(struct sock *sk, struct sk_buff *skb, struct msghdr *msg, __u64 bytes, bool is_tx) {
+static __always_inline void record_traffic(struct sock *sk, struct sk_buff *skb, struct msghdr *msg, __u64 bytes, bool is_tx, __u8 proto) {
 	if (bytes == 0 || sk == NULL) {
 		return;
 	}
@@ -196,6 +200,7 @@ static __always_inline void record_traffic(struct sock *sk, struct sk_buff *skb,
 	key.tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
 	key.ifindex = ifidx;
 	key.is_lan = (sock_class == SOCK_LAN) ? 1 : 0;
+	key.proto = proto;
 
 	struct task_struct *task = (struct task_struct *)bpf_get_current_task_btf();
 	struct task_struct *leader = BPF_CORE_READ(task, group_leader);
@@ -233,7 +238,7 @@ static __always_inline void record_traffic(struct sock *sk, struct sk_buff *skb,
 SEC("fexit/tcp_sendmsg")
 int BPF_PROG(fexit_tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t size, int ret) {
 	if (ret > 0) {
-		record_traffic(sk, NULL, msg, (__u64)ret, true);
+		record_traffic(sk, NULL, msg, (__u64)ret, true, PROTO_TCP);
 	}
 	return 0;
 }
@@ -241,7 +246,7 @@ int BPF_PROG(fexit_tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t size
 SEC("fentry/tcp_cleanup_rbuf")
 int BPF_PROG(fentry_tcp_cleanup_rbuf, struct sock *sk, int copied) {
 	if (copied > 0) {
-		record_traffic(sk, NULL, NULL, (__u64)copied, false);
+		record_traffic(sk, NULL, NULL, (__u64)copied, false, PROTO_TCP);
 	}
 	return 0;
 }
@@ -249,7 +254,7 @@ int BPF_PROG(fentry_tcp_cleanup_rbuf, struct sock *sk, int copied) {
 SEC("fexit/udp_sendmsg")
 int BPF_PROG(fexit_udp_sendmsg, struct sock *sk, struct msghdr *msg, size_t len, int ret) {
 	if (ret > 0) {
-		record_traffic(sk, NULL, msg, (__u64)ret, true);
+		record_traffic(sk, NULL, msg, (__u64)ret, true, PROTO_UDP);
 	}
 	return 0;
 }
@@ -257,7 +262,7 @@ int BPF_PROG(fexit_udp_sendmsg, struct sock *sk, struct msghdr *msg, size_t len,
 SEC("fexit/udpv6_sendmsg")
 int BPF_PROG(fexit_udpv6_sendmsg, struct sock *sk, struct msghdr *msg, size_t len, int ret) {
 	if (ret > 0) {
-		record_traffic(sk, NULL, msg, (__u64)ret, true);
+		record_traffic(sk, NULL, msg, (__u64)ret, true, PROTO_UDP);
 	}
 	return 0;
 }
@@ -265,7 +270,7 @@ int BPF_PROG(fexit_udpv6_sendmsg, struct sock *sk, struct msghdr *msg, size_t le
 SEC("fentry/skb_consume_udp")
 int BPF_PROG(fentry_skb_consume_udp, struct sock *sk, struct sk_buff *skb, int len) {
 	if (len > 0) {
-		record_traffic(sk, skb, NULL, (__u64)len, false);
+		record_traffic(sk, skb, NULL, (__u64)len, false, PROTO_UDP);
 	}
 	return 0;
 }

@@ -119,12 +119,33 @@ func QuerySummary(ctx context.Context, db *sql.DB, p Period, limit int) (Summary
 	return QuerySummaryScoped(ctx, db, p, limit, "", "wan")
 }
 
+func resolveProtoFilter(proto string) (string, []any, error) {
+	switch proto {
+	case "", "all":
+		return "", nil, nil
+	case "tcp":
+		return " AND proto = ?", []any{"tcp"}, nil
+	case "udp":
+		return " AND proto = ?", []any{"udp"}, nil
+	default:
+		return "", nil, fmt.Errorf("invalid proto %q: must be 'tcp', 'udp', or 'all'", proto)
+	}
+}
+
 func QuerySummaryFiltered(ctx context.Context, db *sql.DB, p Period, limit int, iface string) (SummaryReport, error) {
-	return QuerySummaryScoped(ctx, db, p, limit, iface, "wan")
+	return QuerySummaryWithFilters(ctx, db, p, limit, iface, "wan", "all")
 }
 
 func QuerySummaryScoped(ctx context.Context, db *sql.DB, p Period, limit int, iface, scope string) (SummaryReport, error) {
+	return QuerySummaryWithFilters(ctx, db, p, limit, iface, scope, "all")
+}
+
+func QuerySummaryWithFilters(ctx context.Context, db *sql.DB, p Period, limit int, iface, scope, proto string) (SummaryReport, error) {
 	scopeClause, scopeArgs, err := resolveScopeFilter(scope)
+	if err != nil {
+		return SummaryReport{}, err
+	}
+	protoClause, protoArgs, err := resolveProtoFilter(proto)
 	if err != nil {
 		return SummaryReport{}, err
 	}
@@ -143,9 +164,10 @@ func QuerySummaryScoped(ctx context.Context, db *sql.DB, p Period, limit int, if
 		lastFullDay = endDay
 	}
 
-	extraClause := scopeClause
+	extraClause := scopeClause + protoClause
 	var extraArgs []any
 	extraArgs = append(extraArgs, scopeArgs...)
+	extraArgs = append(extraArgs, protoArgs...)
 	if iface != "" {
 		extraClause += " AND iface = ?"
 		extraArgs = append(extraArgs, iface)
@@ -230,14 +252,18 @@ func QuerySummaryScoped(ctx context.Context, db *sql.DB, p Period, limit int, if
 }
 
 func QueryApp(ctx context.Context, db *sql.DB, appName string, p Period, groupBy string) (AppReport, error) {
-	return QueryAppScoped(ctx, db, appName, p, groupBy, "", "wan")
+	return QueryAppWithFilters(ctx, db, appName, p, groupBy, "", "wan", "all")
 }
 
 func QueryAppFiltered(ctx context.Context, db *sql.DB, appName string, p Period, groupBy string, iface string) (AppReport, error) {
-	return QueryAppScoped(ctx, db, appName, p, groupBy, iface, "wan")
+	return QueryAppWithFilters(ctx, db, appName, p, groupBy, iface, "wan", "all")
 }
 
 func QueryAppScoped(ctx context.Context, db *sql.DB, appName string, p Period, groupBy string, iface, scope string) (AppReport, error) {
+	return QueryAppWithFilters(ctx, db, appName, p, groupBy, iface, scope, "all")
+}
+
+func QueryAppWithFilters(ctx context.Context, db *sql.DB, appName string, p Period, groupBy string, iface, scope, proto string) (AppReport, error) {
 	if groupBy != "hour" && groupBy != "day" {
 		return AppReport{}, fmt.Errorf("invalid groupBy %q: must be 'hour' or 'day'", groupBy)
 	}
@@ -245,13 +271,18 @@ func QueryAppScoped(ctx context.Context, db *sql.DB, appName string, p Period, g
 	if err != nil {
 		return AppReport{}, err
 	}
+	protoClause, protoArgs, err := resolveProtoFilter(proto)
+	if err != nil {
+		return AppReport{}, err
+	}
 
 	startTS := p.From.UTC().Truncate(time.Hour).Unix()
 	endTS := p.To.UTC().Truncate(time.Hour).Unix()
 
-	extraClause := scopeClause
+	extraClause := scopeClause + protoClause
 	args := []any{appName, startTS, endTS}
 	args = append(args, scopeArgs...)
+	args = append(args, protoArgs...)
 	if iface != "" {
 		extraClause += " AND iface = ?"
 		args = append(args, iface)

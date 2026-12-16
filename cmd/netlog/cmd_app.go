@@ -16,6 +16,8 @@ func newAppCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobra.
 	var by string = "day"
 	var iface string
 	var scope string
+	var proto string
+	var chart bool
 
 	cmd := &cobra.Command{
 		Use:   "app [appName]",
@@ -56,12 +58,15 @@ func newAppCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobra.
 			}
 			defer store.Close()
 
-			appRep, err := report.QueryAppScoped(cmd.Context(), store.DB(), appName, period, by, iface, scope)
+			appRep, err := report.QueryAppWithFilters(cmd.Context(), store.DB(), appName, period, by, iface, scope, proto)
 			if err != nil {
 				return err
 			}
 
-			return report.WriteApp(out, appRep, format, opts.RawBytes)
+			return report.WriteAppWithOptions(out, appRep, format, report.FormatOptions{
+				RawBytes: opts.RawBytes,
+				Chart:    chart,
+			})
 		},
 	}
 
@@ -71,6 +76,8 @@ func newAppCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobra.
 	cmd.Flags().StringVar(&by, "by", "day", "grouping interval ('hour' or 'day')")
 	cmd.Flags().StringVar(&iface, "iface", "", "filter by network interface name (e.g. wlan0, eth0)")
 	cmd.Flags().StringVar(&scope, "scope", "wan", "traffic scope: wan, lan, or all")
+	cmd.Flags().StringVar(&proto, "proto", "all", "protocol filter: tcp, udp, or all")
+	cmd.Flags().BoolVar(&chart, "chart", false, "include trend bars in table output")
 
 	return cmd
 }

@@ -120,9 +120,11 @@ netlog doctor
 # Shell completion (bash, zsh, fish)
 netlog completion bash > /etc/bash_completion.d/netlog
 
-# Export & formatting flags (available on report/status/doctor/live commands)
-netlog today --json
+# Export, chart & protocol flags
+netlog today --chart
+netlog today --proto tcp --scope all
 netlog report --days 30 --csv > usage.csv
+netlog today --json
 netlog today --bytes
 ```
 
@@ -145,6 +147,11 @@ track_lan = false          # set true to record LAN traffic separately (--scope 
 
 [filtering]
 excluded_apps = []
+group_apps = true          # group multi-process helpers (e.g. Firefox/Chrome) under one name
+
+# Optional custom process grouping rules (suffix '*' matches prefix)
+# [filtering.app_groups]
+# "code*" = "vscode"
 ```
 
 ---

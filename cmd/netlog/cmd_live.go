@@ -18,6 +18,7 @@ func newLiveCmd(out io.Writer, opts *rootOptions) *cobra.Command {
 	var sockPath string
 	var iface string
 	var scope string
+	var proto string
 	var limit int
 	var stream bool
 
@@ -29,10 +30,14 @@ func newLiveCmd(out io.Writer, opts *rootOptions) *cobra.Command {
 			if scope != "wan" && scope != "lan" && scope != "all" {
 				return fmt.Errorf("invalid --scope %q: must be 'wan', 'lan', or 'all'", scope)
 			}
+			if proto != "all" && proto != "tcp" && proto != "udp" {
+				return fmt.Errorf("invalid --proto %q: must be 'tcp', 'udp', or 'all'", proto)
+			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
 			defer stop()
 
 			state := newLiveSession(iface, scope, limit, stream, opts.RawBytes, opts.JSONOut)
+			state.proto = proto
 			return ipc.StreamLive(ctx, sockPath, func(tick ipc.LiveTick) error {
 				return state.RenderTick(out, tick)
 			})
@@ -42,6 +47,7 @@ func newLiveCmd(out io.Writer, opts *rootOptions) *cobra.Command {
 	cmd.Flags().StringVar(&sockPath, "socket", ipc.DefaultSocketPath, "path to netlogd Unix domain socket")
 	cmd.Flags().StringVar(&iface, "iface", "", "filter by network interface name (e.g. wlan0, eth0)")
 	cmd.Flags().StringVar(&scope, "scope", "wan", "traffic scope: wan, lan, or all")
+	cmd.Flags().StringVar(&proto, "proto", "all", "protocol filter: tcp, udp, or all")
 	cmd.Flags().IntVar(&limit, "limit", 0, "limit number of top apps shown")
 	cmd.Flags().BoolVar(&stream, "stream", false, "append output lines instead of refreshing the terminal screen")
 	return cmd
@@ -58,6 +64,7 @@ type liveRow struct {
 type liveSession struct {
 	iface        string
 	scope        string
+	proto        string
 	limit        int
 	stream       bool
 	rawBytes     bool
@@ -92,6 +99,13 @@ func matchScope(scope string, isLAN bool) bool {
 	}
 }
 
+func matchProto(filter, sampleProto string) bool {
+	if filter == "" || filter == "all" {
+		return true
+	}
+	return sampleProto == filter
+}
+
 func (s *liveSession) RenderTick(out io.Writer, tick ipc.LiveTick) error {
 	if s.jsonOut {
 		return json.NewEncoder(out).Encode(tick)
@@ -108,6 +122,9 @@ func (s *liveSession) RenderTick(out io.Writer, tick ipc.LiveTick) error {
 			continue
 		}
 		if !matchScope(s.scope, sample.IsLAN) {
+			continue
+		}
+		if !matchProto(s.proto, sample.Proto) {
 			continue
 		}
 		a := byApp[sample.App]

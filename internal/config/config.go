@@ -35,9 +35,11 @@ type NetworkConfig struct {
 	TrackLAN       bool   `toml:"track_lan"`
 }
 
-// FilteringConfig configures application-level exclusions.
+// FilteringConfig configures application-level exclusions and process grouping.
 type FilteringConfig struct {
-	ExcludedApps []string `toml:"excluded_apps"`
+	ExcludedApps []string          `toml:"excluded_apps"`
+	GroupApps    bool              `toml:"group_apps"`
+	AppGroups    map[string]string `toml:"app_groups"`
 }
 
 // Default returns a Config populated with safe default values.
@@ -57,6 +59,8 @@ func Default() Config {
 		},
 		Filtering: FilteringConfig{
 			ExcludedApps: nil,
+			GroupApps:    true,
+			AppGroups:    nil,
 		},
 	}
 }
@@ -116,6 +120,18 @@ func (c *Config) Validate() error {
 
 	for i, app := range c.Filtering.ExcludedApps {
 		c.Filtering.ExcludedApps[i] = strings.TrimSpace(app)
+	}
+	if len(c.Filtering.AppGroups) > 0 {
+		cleaned := make(map[string]string, len(c.Filtering.AppGroups))
+		for k, v := range c.Filtering.AppGroups {
+			ck := strings.TrimSpace(k)
+			cv := strings.TrimSpace(v)
+			if ck == "" || cv == "" {
+				return fmt.Errorf("config: filtering.app_groups entries must have non-empty key and value (got %q -> %q)", k, v)
+			}
+			cleaned[ck] = cv
+		}
+		c.Filtering.AppGroups = cleaned
 	}
 	return nil
 }

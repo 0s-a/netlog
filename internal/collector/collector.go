@@ -29,6 +29,7 @@ type RawEntry struct {
 	Tgid    uint32
 	Ifindex uint32
 	IsLAN   bool
+	Proto   uint8
 	Comm    string
 	RXBytes uint64
 	TXBytes uint64
@@ -164,7 +165,7 @@ func New(cfg config.Config) (*Collector, error) {
 	return &Collector{
 		objs:      objs,
 		links:     links,
-		resolver:  NewProcResolver(),
+		resolver:  NewProcResolverWithConfig(cfg.Filtering.GroupApps, cfg.Filtering.AppGroups),
 		ifaceRes:  NewIfaceResolver(),
 		excluded:  excluded,
 		numCPUs:   numCPUs,
@@ -195,6 +196,7 @@ func (c *Collector) Flush(now time.Time) ([]storage.TrafficRecord, error) {
 				Tgid:    key.Tgid,
 				Ifindex: key.Ifindex,
 				IsLAN:   key.IsLan != 0,
+				Proto:   key.Proto,
 				Comm:    cString(key.Comm[:]),
 				RXBytes: rx,
 				TXBytes: tx,
@@ -265,6 +267,7 @@ func AggregateEntriesWithIface(
 		app   string
 		iface string
 		isLAN bool
+		proto string
 	}
 
 	hourTS := storage.HourBucket(now)
@@ -281,12 +284,14 @@ func AggregateEntriesWithIface(
 		if ifaceRes != nil {
 			iface = ifaceRes.Resolve(e.Ifindex)
 		}
-		k := aggKey{app: app, iface: iface, isLAN: e.IsLAN}
+		proto := protoName(e.Proto)
+		k := aggKey{app: app, iface: iface, isLAN: e.IsLAN, proto: proto}
 		rec := totals[k]
 		rec.HourTS = hourTS
 		rec.AppName = app
 		rec.Iface = iface
 		rec.IsLAN = e.IsLAN
+		rec.Proto = proto
 		rec.RXBytes += e.RXBytes
 		rec.TXBytes += e.TXBytes
 		totals[k] = rec
@@ -297,6 +302,17 @@ func AggregateEntriesWithIface(
 		out = append(out, rec)
 	}
 	return out
+}
+
+func protoName(proto uint8) string {
+	switch proto {
+	case 6:
+		return "tcp"
+	case 17:
+		return "udp"
+	default:
+		return "unknown"
+	}
 }
 
 func boolToU8(b bool) uint8 {

@@ -5,9 +5,34 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
+	"strings"
 	"text/tabwriter"
 )
+
+// FormatOptions controls table/chart rendering flags for report writers.
+type FormatOptions struct {
+	RawBytes bool
+	Chart    bool
+}
+
+func renderBar(value, max uint64, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	if max == 0 || value == 0 {
+		return strings.Repeat("░", width)
+	}
+	filled := int(math.Round((float64(value) / float64(max)) * float64(width)))
+	if filled > width {
+		filled = width
+	}
+	if filled < 1 {
+		filled = 1
+	}
+	return strings.Repeat("█", filled) + strings.Repeat("░", width-filled)
+}
 
 func FormatBytes(b uint64, raw bool) string {
 	if raw {
@@ -27,6 +52,10 @@ func FormatBytes(b uint64, raw bool) string {
 }
 
 func WriteSummary(w io.Writer, rep SummaryReport, format string, rawBytes bool) error {
+	return WriteSummaryWithOptions(w, rep, format, FormatOptions{RawBytes: rawBytes})
+}
+
+func WriteSummaryWithOptions(w io.Writer, rep SummaryReport, format string, opts FormatOptions) error {
 	if format == "" {
 		format = "table"
 	}
@@ -64,23 +93,59 @@ func WriteSummary(w io.Writer, rep SummaryReport, format string, rawBytes bool) 
 		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 		defer tw.Flush()
 
+		if opts.Chart {
+			if _, err := fmt.Fprintln(tw, "APP\tRX\tTX\tTOTAL\tSHARE"); err != nil {
+				return err
+			}
+			for _, app := range rep.Apps {
+				pct := 0.0
+				if rep.Total.TotalBytes > 0 {
+					pct = (float64(app.TotalBytes) / float64(rep.Total.TotalBytes)) * 100.0
+				}
+				share := fmt.Sprintf("%s %5.1f%%", renderBar(app.TotalBytes, rep.Total.TotalBytes, 10), pct)
+				if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
+					app.App,
+					FormatBytes(app.RXBytes, opts.RawBytes),
+					FormatBytes(app.TXBytes, opts.RawBytes),
+					FormatBytes(app.TotalBytes, opts.RawBytes),
+					share,
+				); err != nil {
+					return err
+				}
+			}
+			totalPct := 0.0
+			if rep.Total.TotalBytes > 0 {
+				totalPct = 100.0
+			}
+			if _, err := fmt.Fprintf(tw, "TOTAL\t%s\t%s\t%s\t%s %5.1f%%\n",
+				FormatBytes(rep.Total.RXBytes, opts.RawBytes),
+				FormatBytes(rep.Total.TXBytes, opts.RawBytes),
+				FormatBytes(rep.Total.TotalBytes, opts.RawBytes),
+				renderBar(rep.Total.TotalBytes, rep.Total.TotalBytes, 10),
+				totalPct,
+			); err != nil {
+				return err
+			}
+			return nil
+		}
+
 		if _, err := fmt.Fprintln(tw, "APP\tRX\tTX\tTOTAL"); err != nil {
 			return err
 		}
 		for _, app := range rep.Apps {
 			if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n",
 				app.App,
-				FormatBytes(app.RXBytes, rawBytes),
-				FormatBytes(app.TXBytes, rawBytes),
-				FormatBytes(app.TotalBytes, rawBytes),
+				FormatBytes(app.RXBytes, opts.RawBytes),
+				FormatBytes(app.TXBytes, opts.RawBytes),
+				FormatBytes(app.TotalBytes, opts.RawBytes),
 			); err != nil {
 				return err
 			}
 		}
 		if _, err := fmt.Fprintf(tw, "TOTAL\t%s\t%s\t%s\n",
-			FormatBytes(rep.Total.RXBytes, rawBytes),
-			FormatBytes(rep.Total.TXBytes, rawBytes),
-			FormatBytes(rep.Total.TotalBytes, rawBytes),
+			FormatBytes(rep.Total.RXBytes, opts.RawBytes),
+			FormatBytes(rep.Total.TXBytes, opts.RawBytes),
+			FormatBytes(rep.Total.TotalBytes, opts.RawBytes),
 		); err != nil {
 			return err
 		}
@@ -92,6 +157,10 @@ func WriteSummary(w io.Writer, rep SummaryReport, format string, rawBytes bool) 
 }
 
 func WriteApp(w io.Writer, rep AppReport, format string, rawBytes bool) error {
+	return WriteAppWithOptions(w, rep, format, FormatOptions{RawBytes: rawBytes})
+}
+
+func WriteAppWithOptions(w io.Writer, rep AppReport, format string, opts FormatOptions) error {
 	if format == "" {
 		format = "table"
 	}
@@ -130,27 +199,61 @@ func WriteApp(w io.Writer, rep AppReport, format string, rawBytes bool) error {
 		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 		defer tw.Flush()
 
-		if _, err := fmt.Fprintln(tw, "TIMESTAMP\tRX\tTX\tTOTAL"); err != nil {
-			return err
+		var maxPt uint64
+		if opts.Chart {
+			for _, pt := range rep.Points {
+				if pt.TotalBytes > maxPt {
+					maxPt = pt.TotalBytes
+				}
+			}
+			if _, err := fmt.Fprintln(tw, "TIMESTAMP\tRX\tTX\tTOTAL\tTREND"); err != nil {
+				return err
+			}
+		} else {
+			if _, err := fmt.Fprintln(tw, "TIMESTAMP\tRX\tTX\tTOTAL"); err != nil {
+				return err
+			}
 		}
 		for _, pt := range rep.Points {
 			tsStr := pt.Timestamp.Format("2006-01-02 15:04:05")
 			if rep.GroupBy == "day" {
 				tsStr = pt.Timestamp.Format("2006-01-02")
 			}
+			if opts.Chart {
+				if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
+					tsStr,
+					FormatBytes(pt.RXBytes, opts.RawBytes),
+					FormatBytes(pt.TXBytes, opts.RawBytes),
+					FormatBytes(pt.TotalBytes, opts.RawBytes),
+					renderBar(pt.TotalBytes, maxPt, 10),
+				); err != nil {
+					return err
+				}
+				continue
+			}
 			if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n",
 				tsStr,
-				FormatBytes(pt.RXBytes, rawBytes),
-				FormatBytes(pt.TXBytes, rawBytes),
-				FormatBytes(pt.TotalBytes, rawBytes),
+				FormatBytes(pt.RXBytes, opts.RawBytes),
+				FormatBytes(pt.TXBytes, opts.RawBytes),
+				FormatBytes(pt.TotalBytes, opts.RawBytes),
 			); err != nil {
 				return err
 			}
 		}
+		if opts.Chart {
+			if _, err := fmt.Fprintf(tw, "TOTAL\t%s\t%s\t%s\t\n",
+				FormatBytes(rep.Total.RXBytes, opts.RawBytes),
+				FormatBytes(rep.Total.TXBytes, opts.RawBytes),
+				FormatBytes(rep.Total.TotalBytes, opts.RawBytes),
+			); err != nil {
+				return err
+			}
+			return nil
+		}
 		if _, err := fmt.Fprintf(tw, "TOTAL\t%s\t%s\t%s\n",
-			FormatBytes(rep.Total.RXBytes, rawBytes),
-			FormatBytes(rep.Total.TXBytes, rawBytes),
-			FormatBytes(rep.Total.TotalBytes, rawBytes),
+			FormatBytes(rep.Total.RXBytes, opts.RawBytes),
+			FormatBytes(rep.Total.TXBytes, opts.RawBytes),
+			FormatBytes(rep.Total.TotalBytes, opts.RawBytes),
 		); err != nil {
 			return err
 		}

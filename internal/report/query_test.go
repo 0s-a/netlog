@@ -74,18 +74,20 @@ func setupTestDB(t *testing.T) *sql.DB {
 			app_name TEXT NOT NULL,
 			iface TEXT NOT NULL DEFAULT '',
 			is_lan INTEGER NOT NULL DEFAULT 0,
+			proto TEXT NOT NULL DEFAULT 'unknown',
 			rx_bytes INTEGER NOT NULL,
 			tx_bytes INTEGER NOT NULL,
-			PRIMARY KEY (hour_ts, app_name, iface, is_lan)
+			PRIMARY KEY (hour_ts, app_name, iface, is_lan, proto)
 		) WITHOUT ROWID;
 		CREATE TABLE traffic_daily (
 			day_ts INTEGER NOT NULL,
 			app_name TEXT NOT NULL,
 			iface TEXT NOT NULL DEFAULT '',
 			is_lan INTEGER NOT NULL DEFAULT 0,
+			proto TEXT NOT NULL DEFAULT 'unknown',
 			rx_bytes INTEGER NOT NULL,
 			tx_bytes INTEGER NOT NULL,
-			PRIMARY KEY (day_ts, app_name, iface, is_lan)
+			PRIMARY KEY (day_ts, app_name, iface, is_lan, proto)
 		) WITHOUT ROWID;
 	`)
 	if err != nil {
@@ -195,5 +197,50 @@ func TestQueryApp(t *testing.T) {
 	}
 	if repDay.Points[0].TotalBytes != 600 {
 		t.Errorf("Expected day 1 total 600, got %d", repDay.Points[0].TotalBytes)
+	}
+}
+
+func TestQueryProtoFiltering(t *testing.T) {
+	db := setupTestDB(t)
+	defer db.Close()
+
+	ctx := context.Background()
+	loc := time.UTC
+	t1 := time.Date(2026, 3, 30, 10, 0, 0, 0, loc)
+	p := TodayPeriod(t1)
+
+	_, err := db.Exec(`INSERT INTO traffic_hourly (hour_ts, app_name, iface, is_lan, proto, rx_bytes, tx_bytes) VALUES
+		(?, 'firefox', 'wlan0', 0, 'tcp', 1000, 200),
+		(?, 'firefox', 'wlan0', 0, 'udp', 500, 100)`, t1.Unix(), t1.Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	allRep, err := QuerySummaryWithFilters(ctx, db, p, 0, "", "wan", "all")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(allRep.Apps) != 1 || allRep.Total.TotalBytes != 1800 {
+		t.Fatalf("expected 1 grouped app with 1800 bytes for proto=all, got %+v", allRep)
+	}
+
+	tcpRep, err := QuerySummaryWithFilters(ctx, db, p, 0, "", "wan", "tcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tcpRep.Total.TotalBytes != 1200 {
+		t.Fatalf("expected 1200 bytes for proto=tcp, got %d", tcpRep.Total.TotalBytes)
+	}
+
+	udpRep, err := QuerySummaryWithFilters(ctx, db, p, 0, "", "wan", "udp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if udpRep.Total.TotalBytes != 600 {
+		t.Fatalf("expected 600 bytes for proto=udp, got %d", udpRep.Total.TotalBytes)
+	}
+
+	if _, err := QuerySummaryWithFilters(ctx, db, p, 0, "", "wan", "icmp"); err == nil {
+		t.Fatal("expected error for invalid proto")
 	}
 }

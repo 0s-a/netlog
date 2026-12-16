@@ -12,12 +12,13 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// TrafficRecord represents aggregated RX/TX bytes for one app (interface, and scope) in one UTC hour bucket.
+// TrafficRecord represents aggregated RX/TX bytes for one app (interface, scope, and protocol) in one UTC hour bucket.
 type TrafficRecord struct {
 	HourTS  int64
 	AppName string
 	Iface   string
 	IsLAN   bool
+	Proto   string
 	RXBytes uint64
 	TXBytes uint64
 }
@@ -123,9 +124,9 @@ func (s *Store) UpsertBatch(ctx context.Context, records []TrafficRecord) error 
 		return fmt.Errorf("begin upsert tx: %w", err)
 	}
 	stmtHour, err := tx.PrepareContext(ctx, `
-		INSERT INTO traffic_hourly (hour_ts, app_name, iface, is_lan, rx_bytes, tx_bytes)
-		VALUES (?, ?, ?, ?, ?, ?)
-		ON CONFLICT (hour_ts, app_name, iface, is_lan) DO UPDATE SET
+		INSERT INTO traffic_hourly (hour_ts, app_name, iface, is_lan, proto, rx_bytes, tx_bytes)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (hour_ts, app_name, iface, is_lan, proto) DO UPDATE SET
 			rx_bytes = rx_bytes + excluded.rx_bytes,
 			tx_bytes = tx_bytes + excluded.tx_bytes;
 	`)
@@ -136,9 +137,9 @@ func (s *Store) UpsertBatch(ctx context.Context, records []TrafficRecord) error 
 	defer stmtHour.Close()
 
 	stmtDay, err := tx.PrepareContext(ctx, `
-		INSERT INTO traffic_daily (day_ts, app_name, iface, is_lan, rx_bytes, tx_bytes)
-		VALUES (?, ?, ?, ?, ?, ?)
-		ON CONFLICT (day_ts, app_name, iface, is_lan) DO UPDATE SET
+		INSERT INTO traffic_daily (day_ts, app_name, iface, is_lan, proto, rx_bytes, tx_bytes)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (day_ts, app_name, iface, is_lan, proto) DO UPDATE SET
 			rx_bytes = rx_bytes + excluded.rx_bytes,
 			tx_bytes = tx_bytes + excluded.tx_bytes;
 	`)
@@ -158,12 +159,16 @@ func (s *Store) UpsertBatch(ctx context.Context, records []TrafficRecord) error 
 		if rec.IsLAN {
 			isLAN = 1
 		}
-		if _, err := stmtHour.ExecContext(ctx, rec.HourTS, rec.AppName, rec.Iface, isLAN, rxBytes, txBytes); err != nil {
+		proto := rec.Proto
+		if proto == "" {
+			proto = "unknown"
+		}
+		if _, err := stmtHour.ExecContext(ctx, rec.HourTS, rec.AppName, rec.Iface, isLAN, proto, rxBytes, txBytes); err != nil {
 			_ = tx.Rollback()
 			return fmt.Errorf("upsert hourly %q: %w", rec.AppName, err)
 		}
 		dayTS := (rec.HourTS / 86400) * 86400
-		if _, err := stmtDay.ExecContext(ctx, dayTS, rec.AppName, rec.Iface, isLAN, rxBytes, txBytes); err != nil {
+		if _, err := stmtDay.ExecContext(ctx, dayTS, rec.AppName, rec.Iface, isLAN, proto, rxBytes, txBytes); err != nil {
 			_ = tx.Rollback()
 			return fmt.Errorf("upsert daily %q: %w", rec.AppName, err)
 		}

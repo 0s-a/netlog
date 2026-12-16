@@ -290,3 +290,44 @@ func TestCLI_ScopeFiltering(t *testing.T) {
 		t.Fatal("expected error for invalid --scope")
 	}
 }
+
+func TestCLI_ProtoAndChart(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "netlog.db")
+	store, err := storage.OpenWrite(dbPath)
+	if err != nil {
+		t.Fatalf("OpenWrite: %v", err)
+	}
+	hourTS := storage.HourBucket(time.Now())
+	if err := store.UpsertBatch(context.Background(), []storage.TrafficRecord{
+		{HourTS: hourTS, AppName: "firefox", Iface: "wlan0", IsLAN: false, Proto: "tcp", RXBytes: 750, TXBytes: 250},
+		{HourTS: hourTS, AppName: "firefox", Iface: "wlan0", IsLAN: false, Proto: "udp", RXBytes: 400, TXBytes: 100},
+	}); err != nil {
+		t.Fatalf("UpsertBatch: %v", err)
+	}
+	_ = store.Close()
+
+	var out bytes.Buffer
+	cmd := NewRootCmd(time.Now, &out)
+	cmd.SetArgs([]string{"today", "--db", dbPath, "--proto", "tcp", "--chart"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("today --proto tcp --chart failed: %v", err)
+	}
+	got := out.String()
+	if !strings.Contains(got, "SHARE") || !strings.Contains(got, "100.0%") || !strings.Contains(got, "firefox") {
+		t.Fatalf("unexpected chart output:\n%s", got)
+	}
+
+	out.Reset()
+	cmdUDP := NewRootCmd(time.Now, &out)
+	cmdUDP.SetArgs([]string{"today", "--db", dbPath, "--proto", "udp", "--json"})
+	if err := cmdUDP.Execute(); err != nil {
+		t.Fatalf("today --proto udp --json failed: %v", err)
+	}
+	var rep report.SummaryReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if rep.Total.TotalBytes != 500 {
+		t.Fatalf("expected 500 UDP bytes, got %d", rep.Total.TotalBytes)
+	}
+}

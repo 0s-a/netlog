@@ -13,6 +13,8 @@ func newTodayCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobr
 	var limit int
 	var iface string
 	var scope string
+	var proto string
+	var chart bool
 
 	cmd := &cobra.Command{
 		Use:   "today",
@@ -30,18 +32,23 @@ func newTodayCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobr
 			defer store.Close()
 
 			period := report.TodayPeriod(nowFn())
-			summary, err := report.QuerySummaryScoped(cmd.Context(), store.DB(), period, limit, iface, scope)
+			summary, err := report.QuerySummaryWithFilters(cmd.Context(), store.DB(), period, limit, iface, scope, proto)
 			if err != nil {
 				return err
 			}
 
-			return report.WriteSummary(out, summary, format, opts.RawBytes)
+			return report.WriteSummaryWithOptions(out, summary, format, report.FormatOptions{
+				RawBytes: opts.RawBytes,
+				Chart:    chart,
+			})
 		},
 	}
 
 	cmd.Flags().IntVar(&limit, "limit", 0, "limit number of top apps shown")
 	cmd.Flags().StringVar(&iface, "iface", "", "filter by network interface name (e.g. wlan0, eth0)")
 	cmd.Flags().StringVar(&scope, "scope", "wan", "traffic scope: wan, lan, or all")
+	cmd.Flags().StringVar(&proto, "proto", "all", "protocol filter: tcp, udp, or all")
+	cmd.Flags().BoolVar(&chart, "chart", false, "include percentage share bars in table output")
 	return cmd
 }
 
@@ -53,6 +60,8 @@ func newReportCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cob
 	var limit int
 	var iface string
 	var scope string
+	var proto string
+	var chart bool
 
 	cmd := &cobra.Command{
 		Use:   "report",
@@ -108,12 +117,15 @@ func newReportCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cob
 			}
 			defer store.Close()
 
-			summary, err := report.QuerySummaryScoped(cmd.Context(), store.DB(), period, limit, iface, scope)
+			summary, err := report.QuerySummaryWithFilters(cmd.Context(), store.DB(), period, limit, iface, scope, proto)
 			if err != nil {
 				return err
 			}
 
-			return report.WriteSummary(out, summary, format, opts.RawBytes)
+			return report.WriteSummaryWithOptions(out, summary, format, report.FormatOptions{
+				RawBytes: opts.RawBytes,
+				Chart:    chart,
+			})
 		},
 	}
 
@@ -124,6 +136,8 @@ func newReportCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cob
 	cmd.Flags().IntVar(&limit, "limit", 0, "limit number of top apps shown")
 	cmd.Flags().StringVar(&iface, "iface", "", "filter by network interface name (e.g. wlan0, eth0)")
 	cmd.Flags().StringVar(&scope, "scope", "wan", "traffic scope: wan, lan, or all")
+	cmd.Flags().StringVar(&proto, "proto", "all", "protocol filter: tcp, udp, or all")
+	cmd.Flags().BoolVar(&chart, "chart", false, "include percentage share bars in table output")
 
 	return cmd
 }

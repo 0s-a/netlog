@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -19,20 +20,53 @@ type cacheEntry struct {
 	expiresAt time.Time
 }
 
+type appGroupRule struct {
+	pattern  string
+	isPrefix bool
+	group    string
+	custom   bool
+}
+
+var defaultAppGroups = map[string]string{
+	// Firefox multi-process helpers
+	"Isolated Web Co": "firefox",
+	"Web Content":     "firefox",
+	"WebExtensions":   "firefox",
+	"Privileged Cont": "firefox",
+	"RDD Process":     "firefox",
+	"Socket Process":  "firefox",
+	"Utility Process": "firefox",
+	"firefox-bin":     "firefox",
+	"firefox-esr":     "firefox",
+	// Chrome / Chromium helpers
+	"chrome_crashpad": "chrome",
+	"chrome-sandbox":  "chrome",
+	"nacl_helper":     "chrome",
+	"google-chrome":   "chrome",
+}
+
 // ProcResolver resolves a process TGID to its executable name via /proc/<tgid>/exe,
 // falling back to the kernel-captured comm when the process has already exited.
 type ProcResolver struct {
-	mu       sync.Mutex
-	cache    map[procCacheKey]cacheEntry
-	maxSize  int
-	ttl      time.Duration
-	now      func() time.Time
-	readlink func(string) (string, error)
+	mu         sync.Mutex
+	cache      map[procCacheKey]cacheEntry
+	maxSize    int
+	ttl        time.Duration
+	groupRules []appGroupRule
+	now        func() time.Time
+	readlink   func(string) (string, error)
 }
 
-// NewProcResolver returns a ProcResolver with default cache sizing and TTL.
+// NewProcResolver returns a ProcResolver with default cache sizing, TTL, and default app grouping.
 func NewProcResolver() *ProcResolver {
-	return NewProcResolverWithReader(4096, 5*time.Minute, time.Now, os.Readlink)
+	return NewProcResolverWithConfig(true, nil)
+}
+
+// NewProcResolverWithConfig returns a ProcResolver configured with app grouping rules.
+func NewProcResolverWithConfig(groupApps bool, customGroups map[string]string) *ProcResolver {
+	r := NewProcResolverWithReader(4096, 5*time.Minute, time.Now, os.Readlink)
+	r.groupRules = buildGroupRules(groupApps, customGroups)
+	return r
 }
 
 // NewProcResolverWithReader constructs a ProcResolver with injectable clock and readlink for testing.
@@ -49,6 +83,71 @@ func NewProcResolverWithReader(
 		now:      now,
 		readlink: readlink,
 	}
+}
+
+func buildGroupRules(groupApps bool, customGroups map[string]string) []appGroupRule {
+	if !groupApps {
+		return nil
+	}
+	rules := make([]appGroupRule, 0, len(defaultAppGroups)+len(customGroups))
+	addRule := func(rawPattern, group string, custom bool) {
+		p := strings.TrimSpace(rawPattern)
+		g := strings.TrimSpace(group)
+		if p == "" || g == "" {
+			return
+		}
+		isPrefix := strings.HasSuffix(p, "*")
+		if isPrefix {
+			p = strings.TrimSuffix(p, "*")
+			if p == "" {
+				return
+			}
+		}
+		rules = append(rules, appGroupRule{
+			pattern:  p,
+			isPrefix: isPrefix,
+			group:    g,
+			custom:   custom,
+		})
+	}
+
+	for p, g := range customGroups {
+		addRule(p, g, true)
+	}
+	for p, g := range defaultAppGroups {
+		if _, overridden := customGroups[p]; !overridden {
+			addRule(p, g, false)
+		}
+	}
+
+	// Sort deterministically once at startup: custom rules first, exact matches before prefixes,
+	// and longest pattern first so Go map iteration order never affects matching.
+	sort.Slice(rules, func(i, j int) bool {
+		if rules[i].custom != rules[j].custom {
+			return rules[i].custom
+		}
+		if rules[i].isPrefix != rules[j].isPrefix {
+			return !rules[i].isPrefix
+		}
+		if len(rules[i].pattern) != len(rules[j].pattern) {
+			return len(rules[i].pattern) > len(rules[j].pattern)
+		}
+		return rules[i].pattern < rules[j].pattern
+	})
+	return rules
+}
+
+func (r *ProcResolver) normalizeAppName(name string) string {
+	for _, rule := range r.groupRules {
+		if rule.isPrefix {
+			if strings.HasPrefix(name, rule.pattern) {
+				return rule.group
+			}
+		} else if name == rule.pattern {
+			return rule.group
+		}
+	}
+	return name
 }
 
 // Resolve returns the best-effort application name for (tgid, fallbackComm).
@@ -82,6 +181,7 @@ func (r *ProcResolver) Resolve(tgid uint32, fallbackComm string) string {
 	if resolved == "" {
 		resolved = fmt.Sprintf("pid-%d", tgid)
 	}
+	resolved = r.normalizeAppName(resolved)
 
 	r.mu.Lock()
 	if len(r.cache) >= r.maxSize {

@@ -36,6 +36,7 @@ type pendingKey struct {
 	app    string
 	iface  string
 	isLAN  bool
+	proto  string
 }
 
 // Daemon coordinates periodic flushing of eBPF traffic stats, lazy live streaming, and daily retention pruning.
@@ -184,12 +185,13 @@ func (d *Daemon) sampleLive() error {
 		if r.RXBytes == 0 && r.TXBytes == 0 {
 			continue
 		}
-		k := pendingKey{hourTS: r.HourTS, app: r.AppName, iface: r.Iface, isLAN: r.IsLAN}
+		k := pendingKey{hourTS: r.HourTS, app: r.AppName, iface: r.Iface, isLAN: r.IsLAN, proto: r.Proto}
 		acc := d.pending[k]
 		acc.HourTS = r.HourTS
 		acc.AppName = r.AppName
 		acc.Iface = r.Iface
 		acc.IsLAN = r.IsLAN
+		acc.Proto = r.Proto
 		acc.RXBytes += r.RXBytes
 		acc.TXBytes += r.TXBytes
 		d.pending[k] = acc
@@ -198,6 +200,7 @@ func (d *Daemon) sampleLive() error {
 			App:     r.AppName,
 			Iface:   r.Iface,
 			IsLAN:   r.IsLAN,
+			Proto:   r.Proto,
 			RXBytes: r.RXBytes,
 			TXBytes: r.TXBytes,
 		})
