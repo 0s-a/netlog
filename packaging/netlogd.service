@@ -9,6 +9,7 @@ User=netlog
 Group=netlog
 ExecStart=/usr/local/bin/netlogd --config /etc/netlog/config.toml
 Environment=GOGC=50
+Environment=GOMEMLIMIT=32MiB
 Restart=on-failure
 RestartSec=5s
 AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_DAC_READ_SEARCH
