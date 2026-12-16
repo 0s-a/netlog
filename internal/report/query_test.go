@@ -209,9 +209,16 @@ func TestQueryProtoFiltering(t *testing.T) {
 	t1 := time.Date(2026, 3, 30, 10, 0, 0, 0, loc)
 	p := TodayPeriod(t1)
 
+	dayTS := time.Date(2026, 3, 30, 0, 0, 0, 0, loc).Unix()
 	_, err := db.Exec(`INSERT INTO traffic_hourly (hour_ts, app_name, iface, is_lan, proto, rx_bytes, tx_bytes) VALUES
 		(?, 'firefox', 'wlan0', 0, 'tcp', 1000, 200),
 		(?, 'firefox', 'wlan0', 0, 'udp', 500, 100)`, t1.Unix(), t1.Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`INSERT INTO traffic_daily (day_ts, app_name, iface, is_lan, proto, rx_bytes, tx_bytes) VALUES
+		(?, 'firefox', 'wlan0', 0, 'tcp', 1000, 200),
+		(?, 'firefox', 'wlan0', 0, 'udp', 500, 100)`, dayTS, dayTS)
 	if err != nil {
 		t.Fatal(err)
 	}
