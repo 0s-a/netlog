@@ -57,10 +57,32 @@ func TestProcResolver_CacheTTLExpiration(t *testing.T) {
 	if got := r.Resolve(42, "app1"); got != "app1" || calls != 1 {
 		t.Fatalf("expected cached app1 with 1 call, got %q (calls=%d)", got, calls)
 	}
-	// Advance past TTL (simulating PID reuse).
+	// Advance past TTL (simulating PID reuse with expired cache).
 	now = now.Add(2 * time.Minute)
 	if got := r.Resolve(42, "app2"); got != "app2" || calls != 2 {
 		t.Fatalf("expected refreshed app2 after TTL, got %q (calls=%d)", got, calls)
+	}
+}
+
+func TestProcResolver_TgidReuseDifferentComm(t *testing.T) {
+	now := time.Date(2026, 12, 8, 3, 0, 0, 0, time.UTC)
+	exe := "/usr/bin/curl"
+	calls := 0
+	r := collector.NewProcResolverWithReader(128, 5*time.Minute, func() time.Time { return now }, func(path string) (string, error) {
+		calls++
+		return exe, nil
+	})
+
+	if got := r.Resolve(77, "curl"); got != "curl" {
+		t.Fatalf("expected curl, got %q", got)
+	}
+	// Within TTL, same tgid is reused by a different process with a different comm.
+	exe = "/usr/bin/wget"
+	if got := r.Resolve(77, "wget"); got != "wget" {
+		t.Fatalf("expected wget on tgid reuse within TTL, got %q", got)
+	}
+	if calls != 2 {
+		t.Fatalf("expected 2 readlink calls, got %d", calls)
 	}
 }
 

@@ -9,6 +9,11 @@ import (
 	"time"
 )
 
+type procCacheKey struct {
+	tgid uint32
+	comm string
+}
+
 type cacheEntry struct {
 	name      string
 	expiresAt time.Time
@@ -18,7 +23,7 @@ type cacheEntry struct {
 // falling back to the kernel-captured comm when the process has already exited.
 type ProcResolver struct {
 	mu       sync.Mutex
-	cache    map[uint32]cacheEntry
+	cache    map[procCacheKey]cacheEntry
 	maxSize  int
 	ttl      time.Duration
 	now      func() time.Time
@@ -38,7 +43,7 @@ func NewProcResolverWithReader(
 	readlink func(string) (string, error),
 ) *ProcResolver {
 	return &ProcResolver{
-		cache:    make(map[uint32]cacheEntry, 256),
+		cache:    make(map[procCacheKey]cacheEntry, 256),
 		maxSize:  maxSize,
 		ttl:      ttl,
 		now:      now,
@@ -57,8 +62,9 @@ func (r *ProcResolver) Resolve(tgid uint32, fallbackComm string) string {
 	}
 
 	now := r.now()
+	cacheKey := procCacheKey{tgid: tgid, comm: comm}
 	r.mu.Lock()
-	if entry, ok := r.cache[tgid]; ok && now.Before(entry.expiresAt) {
+	if entry, ok := r.cache[cacheKey]; ok && now.Before(entry.expiresAt) {
 		r.mu.Unlock()
 		return entry.name
 	}
@@ -82,7 +88,7 @@ func (r *ProcResolver) Resolve(tgid uint32, fallbackComm string) string {
 		// Simple bounded reset avoids unbounded RSS growth on long-running daemons.
 		clear(r.cache)
 	}
-	r.cache[tgid] = cacheEntry{
+	r.cache[cacheKey] = cacheEntry{
 		name:      resolved,
 		expiresAt: now.Add(r.ttl),
 	}

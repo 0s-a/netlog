@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime/debug"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cilium/ebpf"
@@ -15,9 +17,17 @@ import (
 	"github.com/husam/netlog/internal/storage"
 )
 
+const flushBatchSize = 512
+
+// DiagStats holds in-kernel diagnostic counters from the eBPF diag_stats map.
+type DiagStats struct {
+	MapFullDrops uint64
+}
+
 // RawEntry holds summed per-CPU byte counters read from the eBPF map for one key.
 type RawEntry struct {
 	Tgid    uint32
+	Ifindex uint32
 	Comm    string
 	RXBytes uint64
 	TXBytes uint64
@@ -25,10 +35,56 @@ type RawEntry struct {
 
 // Collector manages the eBPF programs, links, and periodic aggregation of per-app traffic.
 type Collector struct {
-	objs     bpf.NetlogObjects
-	links    []link.Link
-	resolver *ProcResolver
-	excluded map[string]struct{}
+	objs      bpf.NetlogObjects
+	links     []link.Link
+	resolver  *ProcResolver
+	ifaceRes  *IfaceResolver
+	excluded  map[string]struct{}
+	flushMu   sync.Mutex
+	numCPUs   int
+	batchKeys []bpf.NetlogTrafficKeyT
+	batchVals []bpf.NetlogTrafficValT
+}
+
+// IfaceResolver caches kernel interface index to name mappings.
+type IfaceResolver struct {
+	mu     sync.Mutex
+	cache  map[uint32]string
+	lookup func(int) (*net.Interface, error)
+}
+
+// NewIfaceResolver creates an IfaceResolver backed by net.InterfaceByIndex.
+func NewIfaceResolver() *IfaceResolver {
+	return &IfaceResolver{
+		cache:  make(map[uint32]string, 16),
+		lookup: net.InterfaceByIndex,
+	}
+}
+
+// Resolve returns the interface name for ifindex, or "unknown" when ifindex is 0 or unresolved.
+func (r *IfaceResolver) Resolve(ifindex uint32) string {
+	if r == nil || ifindex == 0 {
+		return "unknown"
+	}
+	r.mu.Lock()
+	if name, ok := r.cache[ifindex]; ok {
+		r.mu.Unlock()
+		return name
+	}
+	r.mu.Unlock()
+
+	name := "unknown"
+	if iface, err := r.lookup(int(ifindex)); err == nil && iface != nil && iface.Name != "" {
+		name = iface.Name
+	}
+
+	r.mu.Lock()
+	if len(r.cache) >= 256 {
+		clear(r.cache)
+	}
+	r.cache[ifindex] = name
+	r.mu.Unlock()
+	return name
 }
 
 // New loads and attaches the netlog eBPF programs configured according to cfg.
@@ -84,6 +140,15 @@ func New(cfg config.Config) (*Collector, error) {
 		links = append(links, l)
 	}
 
+	numCPUs, err := ebpf.PossibleCPU()
+	if err != nil {
+		for _, l := range links {
+			_ = l.Close()
+		}
+		_ = objs.Close()
+		return nil, fmt.Errorf("detect possible CPUs: %w", err)
+	}
+
 	excluded := make(map[string]struct{}, len(cfg.Filtering.ExcludedApps))
 	for _, app := range cfg.Filtering.ExcludedApps {
 		if a := strings.TrimSpace(app); a != "" {
@@ -91,47 +156,70 @@ func New(cfg config.Config) (*Collector, error) {
 		}
 	}
 
+	// Reclaim temporary BTF parsing allocations immediately after LoadAndAssign.
+	debug.FreeOSMemory()
+
 	return &Collector{
-		objs:     objs,
-		links:    links,
-		resolver: NewProcResolver(),
-		excluded: excluded,
+		objs:      objs,
+		links:     links,
+		resolver:  NewProcResolver(),
+		ifaceRes:  NewIfaceResolver(),
+		excluded:  excluded,
+		numCPUs:   numCPUs,
+		batchKeys: make([]bpf.NetlogTrafficKeyT, flushBatchSize),
+		batchVals: make([]bpf.NetlogTrafficValT, flushBatchSize*numCPUs),
 	}, nil
 }
 
 // Flush drains all accumulated traffic entries from the eBPF map and aggregates them by app.
 func (c *Collector) Flush(now time.Time) ([]storage.TrafficRecord, error) {
-	var keys []bpf.NetlogTrafficKeyT
+	c.flushMu.Lock()
+	defer c.flushMu.Unlock()
+
 	var entries []RawEntry
+	var cursor ebpf.MapBatchCursor
 
-	var key bpf.NetlogTrafficKeyT
-	var perCPU []bpf.NetlogTrafficValT
-	iter := c.objs.TrafficStats.Iterate()
-	for iter.Next(&key, &perCPU) {
-		var rx, tx uint64
-		for _, v := range perCPU {
-			rx += v.RxBytes
-			tx += v.TxBytes
+	for {
+		count, err := c.objs.TrafficStats.BatchLookupAndDelete(&cursor, c.batchKeys, c.batchVals, nil)
+		for i := 0; i < count; i++ {
+			key := c.batchKeys[i]
+			perCPU := c.batchVals[i*c.numCPUs : (i+1)*c.numCPUs]
+			var rx, tx uint64
+			for _, v := range perCPU {
+				rx += v.RxBytes
+				tx += v.TxBytes
+			}
+			entries = append(entries, RawEntry{
+				Tgid:    key.Tgid,
+				Ifindex: key.Ifindex,
+				Comm:    cString(key.Comm[:]),
+				RXBytes: rx,
+				TXBytes: tx,
+			})
 		}
-		keys = append(keys, key)
-		entries = append(entries, RawEntry{
-			Tgid:    key.Tgid,
-			Comm:    cString(key.Comm[:]),
-			RXBytes: rx,
-			TXBytes: tx,
-		})
-	}
-	if err := iter.Err(); err != nil {
-		return nil, fmt.Errorf("iterate traffic_stats: %w", err)
-	}
-
-	for i := range keys {
-		if err := c.objs.TrafficStats.Delete(&keys[i]); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-			return nil, fmt.Errorf("delete traffic_stats key: %w", err)
+		if err != nil {
+			if errors.Is(err, ebpf.ErrKeyNotExist) {
+				break
+			}
+			return nil, fmt.Errorf("batch lookup and delete traffic_stats: %w", err)
 		}
 	}
 
-	return AggregateEntries(entries, now, c.resolver, c.excluded), nil
+	return AggregateEntriesWithIface(entries, now, c.resolver, c.ifaceRes, c.excluded), nil
+}
+
+// DiagStats reads and sums the in-kernel diagnostic counters across all CPUs.
+func (c *Collector) DiagStats() (DiagStats, error) {
+	var key uint32
+	var perCPU []bpf.NetlogDiagStatsT
+	if err := c.objs.DiagStats.Lookup(&key, &perCPU); err != nil {
+		return DiagStats{}, fmt.Errorf("lookup diag_stats: %w", err)
+	}
+	var out DiagStats
+	for _, v := range perCPU {
+		out.MapFullDrops += v.MapFullDrops
+	}
+	return out, nil
 }
 
 // Close detaches all eBPF links and releases kernel resources.
@@ -155,12 +243,28 @@ func AggregateEntries(
 	resolver *ProcResolver,
 	excluded map[string]struct{},
 ) []storage.TrafficRecord {
+	return AggregateEntriesWithIface(entries, now, resolver, nil, excluded)
+}
+
+// AggregateEntriesWithIface resolves process and interface names, filters excluded apps, and sums bytes per (app, iface) for hour(now).
+func AggregateEntriesWithIface(
+	entries []RawEntry,
+	now time.Time,
+	resolver *ProcResolver,
+	ifaceRes *IfaceResolver,
+	excluded map[string]struct{},
+) []storage.TrafficRecord {
 	if len(entries) == 0 {
 		return nil
 	}
 
+	type aggKey struct {
+		app   string
+		iface string
+	}
+
 	hourTS := storage.HourBucket(now)
-	totals := make(map[string]storage.TrafficRecord, len(entries))
+	totals := make(map[aggKey]storage.TrafficRecord, len(entries))
 	for _, e := range entries {
 		if e.RXBytes == 0 && e.TXBytes == 0 {
 			continue
@@ -169,12 +273,18 @@ func AggregateEntries(
 		if _, skip := excluded[app]; skip {
 			continue
 		}
-		rec := totals[app]
+		iface := ""
+		if ifaceRes != nil {
+			iface = ifaceRes.Resolve(e.Ifindex)
+		}
+		k := aggKey{app: app, iface: iface}
+		rec := totals[k]
 		rec.HourTS = hourTS
 		rec.AppName = app
+		rec.Iface = iface
 		rec.RXBytes += e.RXBytes
 		rec.TXBytes += e.TXBytes
-		totals[app] = rec
+		totals[k] = rec
 	}
 
 	out := make([]storage.TrafficRecord, 0, len(totals))

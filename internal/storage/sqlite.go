@@ -12,10 +12,11 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// TrafficRecord represents aggregated RX/TX bytes for one app in one UTC hour bucket.
+// TrafficRecord represents aggregated RX/TX bytes for one app (and interface) in one UTC hour bucket.
 type TrafficRecord struct {
 	HourTS  int64
 	AppName string
+	Iface   string
 	RXBytes uint64
 	TXBytes uint64
 }
@@ -36,7 +37,7 @@ func OpenWrite(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("create db directory: %w", err)
 	}
 
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)", dbPath)
+	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=cache_size(-1000)", dbPath)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite write %q: %w", dbPath, err)
@@ -63,7 +64,7 @@ func OpenReadOnly(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("stat db %q: %w", dbPath, err)
 	}
 
-	dsn := fmt.Sprintf("file:%s?_pragma=query_only(ON)&_pragma=busy_timeout(5000)", dbPath)
+	dsn := fmt.Sprintf("file:%s?_pragma=query_only(ON)&_pragma=busy_timeout(5000)&_pragma=cache_size(-1000)", dbPath)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite read %q: %w", dbPath, err)
@@ -121,9 +122,9 @@ func (s *Store) UpsertBatch(ctx context.Context, records []TrafficRecord) error 
 		return fmt.Errorf("begin upsert tx: %w", err)
 	}
 	stmtHour, err := tx.PrepareContext(ctx, `
-		INSERT INTO traffic_hourly (hour_ts, app_name, rx_bytes, tx_bytes)
-		VALUES (?, ?, ?, ?)
-		ON CONFLICT (hour_ts, app_name) DO UPDATE SET
+		INSERT INTO traffic_hourly (hour_ts, app_name, iface, rx_bytes, tx_bytes)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT (hour_ts, app_name, iface) DO UPDATE SET
 			rx_bytes = rx_bytes + excluded.rx_bytes,
 			tx_bytes = tx_bytes + excluded.tx_bytes;
 	`)
@@ -134,9 +135,9 @@ func (s *Store) UpsertBatch(ctx context.Context, records []TrafficRecord) error 
 	defer stmtHour.Close()
 
 	stmtDay, err := tx.PrepareContext(ctx, `
-		INSERT INTO traffic_daily (day_ts, app_name, rx_bytes, tx_bytes)
-		VALUES (?, ?, ?, ?)
-		ON CONFLICT (day_ts, app_name) DO UPDATE SET
+		INSERT INTO traffic_daily (day_ts, app_name, iface, rx_bytes, tx_bytes)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT (day_ts, app_name, iface) DO UPDATE SET
 			rx_bytes = rx_bytes + excluded.rx_bytes,
 			tx_bytes = tx_bytes + excluded.tx_bytes;
 	`)
@@ -152,12 +153,12 @@ func (s *Store) UpsertBatch(ctx context.Context, records []TrafficRecord) error 
 		}
 		rxBytes := clampInt64(rec.RXBytes)
 		txBytes := clampInt64(rec.TXBytes)
-		if _, err := stmtHour.ExecContext(ctx, rec.HourTS, rec.AppName, rxBytes, txBytes); err != nil {
+		if _, err := stmtHour.ExecContext(ctx, rec.HourTS, rec.AppName, rec.Iface, rxBytes, txBytes); err != nil {
 			_ = tx.Rollback()
 			return fmt.Errorf("upsert hourly %q: %w", rec.AppName, err)
 		}
 		dayTS := (rec.HourTS / 86400) * 86400
-		if _, err := stmtDay.ExecContext(ctx, dayTS, rec.AppName, rxBytes, txBytes); err != nil {
+		if _, err := stmtDay.ExecContext(ctx, dayTS, rec.AppName, rec.Iface, rxBytes, txBytes); err != nil {
 			_ = tx.Rollback()
 			return fmt.Errorf("upsert daily %q: %w", rec.AppName, err)
 		}

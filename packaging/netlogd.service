@@ -8,6 +8,7 @@ Type=simple
 User=netlog
 Group=netlog
 ExecStart=/usr/local/bin/netlogd --config /etc/netlog/config.toml
+Environment=GOGC=50
 Restart=on-failure
 RestartSec=5s
 AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_DAC_READ_SEARCH
@@ -19,6 +20,8 @@ PrivateTmp=true
 ProtectKernelTunables=true
 ProtectControlGroups=true
 ReadWritePaths=/var/lib/netlog
+RuntimeDirectory=netlog
+RuntimeDirectoryMode=0750
 StateDirectory=netlog
 StateDirectoryMode=0750
 UMask=0027

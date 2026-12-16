@@ -24,6 +24,9 @@ func TestLoadNetlogSpec(t *testing.T) {
 	if _, ok := spec.Maps[NetlogMapTrafficStats]; !ok {
 		t.Errorf("missing expected eBPF map %q", NetlogMapTrafficStats)
 	}
+	if _, ok := spec.Maps[NetlogMapDiagStats]; !ok {
+		t.Errorf("missing expected eBPF map %q", NetlogMapDiagStats)
+	}
 
 	requiredVars := []string{
 		NetlogVarIgnoreLoopback,

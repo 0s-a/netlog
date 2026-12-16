@@ -30,10 +30,21 @@ struct traffic_val_t {
 
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_HASH);
-	__uint(max_entries, 16384);
+	__uint(max_entries, 4096);
 	__type(key, struct traffic_key_t);
 	__type(value, struct traffic_val_t);
 } traffic_stats SEC(".maps");
+
+struct diag_stats_t {
+	__u64 map_full_drops;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct diag_stats_t);
+} diag_stats SEC(".maps");
 
 static __always_inline bool is_ignored_ipv4(__be32 addr_be) {
 	__u32 ip = bpf_ntohl(addr_be);
@@ -203,7 +214,13 @@ static __always_inline void record_traffic(struct sock *sk, struct sk_buff *skb,
 	} else {
 		init.rx_bytes = bytes;
 	}
-	bpf_map_update_elem(&traffic_stats, &key, &init, BPF_NOEXIST);
+	if (bpf_map_update_elem(&traffic_stats, &key, &init, BPF_NOEXIST) < 0) {
+		__u32 diag_key = 0;
+		struct diag_stats_t *diag = bpf_map_lookup_elem(&diag_stats, &diag_key);
+		if (diag != NULL) {
+			diag->map_full_drops += 1;
+		}
+	}
 }
 
 SEC("fexit/tcp_sendmsg")

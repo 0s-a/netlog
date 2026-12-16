@@ -14,6 +14,7 @@ func newAppCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobra.
 	var from string
 	var to string
 	var by string = "day"
+	var iface string
 
 	cmd := &cobra.Command{
 		Use:   "app [appName]",
@@ -54,7 +55,7 @@ func newAppCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobra.
 			}
 			defer store.Close()
 
-			appRep, err := report.QueryApp(cmd.Context(), store.DB(), appName, period, by)
+			appRep, err := report.QueryAppFiltered(cmd.Context(), store.DB(), appName, period, by, iface)
 			if err != nil {
 				return err
 			}
@@ -67,6 +68,7 @@ func newAppCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobra.
 	cmd.Flags().StringVar(&from, "from", "", "start date for custom range (YYYY-MM-DD)")
 	cmd.Flags().StringVar(&to, "to", "", "end date for custom range (YYYY-MM-DD)")
 	cmd.Flags().StringVar(&by, "by", "day", "grouping interval ('hour' or 'day')")
+	cmd.Flags().StringVar(&iface, "iface", "", "filter by network interface name (e.g. wlan0, eth0)")
 
 	return cmd
 }

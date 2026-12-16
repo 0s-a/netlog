@@ -3,9 +3,13 @@ package netlogd
 import (
 	"context"
 	"log/slog"
+	"os"
+	"sync"
 	"time"
 
+	"github.com/husam/netlog/internal/collector"
 	"github.com/husam/netlog/internal/config"
+	"github.com/husam/netlog/internal/ipc"
 	"github.com/husam/netlog/internal/storage"
 )
 
@@ -15,6 +19,11 @@ type TrafficSource interface {
 	Close() error
 }
 
+// DiagProvider is optionally implemented by TrafficSource to expose in-kernel diagnostic counters.
+type DiagProvider interface {
+	DiagStats() (collector.DiagStats, error)
+}
+
 // TrafficSink defines the interface for persisting and pruning traffic records.
 type TrafficSink interface {
 	UpsertBatch(ctx context.Context, records []storage.TrafficRecord) error
@@ -22,14 +31,27 @@ type TrafficSink interface {
 	Close() error
 }
 
-// Daemon coordinates periodic flushing of eBPF traffic stats and daily retention pruning.
+type pendingKey struct {
+	hourTS int64
+	app    string
+	iface  string
+}
+
+// Daemon coordinates periodic flushing of eBPF traffic stats, lazy live streaming, and daily retention pruning.
 type Daemon struct {
 	src           TrafficSource
 	sink          TrafficSink
 	flushInterval time.Duration
 	retentionDays int
 	now           func() time.Time
+	startedAt     time.Time
 	logger        *slog.Logger
+
+	mu            sync.Mutex
+	pending       map[pendingKey]storage.TrafficRecord
+	lastFlushAt   *time.Time
+	liveClientsCh chan int
+	liveBroadcast func(ipc.LiveTick)
 }
 
 // NewDaemon initializes a Daemon instance with configuration parameters.
@@ -41,13 +63,67 @@ func NewDaemon(src TrafficSource, sink TrafficSink, cfg config.Config, logger *s
 	if flushInterval <= 0 {
 		flushInterval = 60 * time.Second
 	}
+	nowFn := time.Now
 	return &Daemon{
 		src:           src,
 		sink:          sink,
 		flushInterval: flushInterval,
 		retentionDays: cfg.Storage.RetentionDays,
-		now:           time.Now,
+		now:           nowFn,
+		startedAt:     nowFn(),
 		logger:        logger,
+		pending:       make(map[pendingKey]storage.TrafficRecord),
+		liveClientsCh: make(chan int, 16),
+	}
+}
+
+// SetLiveBroadcaster registers a callback invoked with 1-second live traffic snapshots.
+func (d *Daemon) SetLiveBroadcaster(fn func(ipc.LiveTick)) {
+	d.mu.Lock()
+	d.liveBroadcast = fn
+	d.mu.Unlock()
+}
+
+// NotifyLiveClients informs the daemon loop when the number of connected /live clients changes.
+func (d *Daemon) NotifyLiveClients(count int) {
+	select {
+	case d.liveClientsCh <- count:
+	default:
+		// Drain stale notification if full and push latest count.
+		select {
+		case <-d.liveClientsCh:
+		default:
+		}
+		select {
+		case d.liveClientsCh <- count:
+		default:
+		}
+	}
+}
+
+// Status returns a snapshot of daemon health and eBPF drop counters for IPC /status queries.
+func (d *Daemon) Status() ipc.StatusResponse {
+	d.mu.Lock()
+	var lastFlush *time.Time
+	if d.lastFlushAt != nil {
+		t := *d.lastFlushAt
+		lastFlush = &t
+	}
+	d.mu.Unlock()
+
+	var drops uint64
+	if dp, ok := d.src.(DiagProvider); ok {
+		if ds, err := dp.DiagStats(); err == nil {
+			drops = ds.MapFullDrops
+		}
+	}
+
+	return ipc.StatusResponse{
+		Running:      true,
+		PID:          os.Getpid(),
+		UptimeSec:    int64(d.now().Sub(d.startedAt).Seconds()),
+		LastFlushAt:  lastFlush,
+		MapFullDrops: drops,
 	}
 }
 
@@ -61,12 +137,29 @@ func (d *Daemon) Run(ctx context.Context) error {
 	pruneTicker := time.NewTicker(24 * time.Hour)
 	defer pruneTicker.Stop()
 
+	liveTicker := time.NewTicker(time.Second)
+	liveTicker.Stop()
+	defer liveTicker.Stop()
+	liveActive := false
+
 	for {
 		select {
 		case <-ctx.Done():
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			return d.flushOnce(shutdownCtx)
+		case count := <-d.liveClientsCh:
+			if count > 0 && !liveActive {
+				liveTicker.Reset(time.Second)
+				liveActive = true
+			} else if count <= 0 && liveActive {
+				liveTicker.Stop()
+				liveActive = false
+			}
+		case <-liveTicker.C:
+			if err := d.sampleLive(); err != nil {
+				d.logger.Error("live sample failed", "err", err)
+			}
 		case <-flushTicker.C:
 			if err := d.flushOnce(ctx); err != nil {
 				d.logger.Error("flush failed", "err", err)
@@ -77,15 +170,82 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 }
 
-func (d *Daemon) flushOnce(ctx context.Context) error {
-	records, err := d.src.Flush(d.now())
+func (d *Daemon) sampleLive() error {
+	now := d.now()
+	records, err := d.src.Flush(now)
 	if err != nil {
 		return err
 	}
-	if len(records) == 0 {
+
+	samples := make([]ipc.LiveSample, 0, len(records))
+	d.mu.Lock()
+	for _, r := range records {
+		if r.RXBytes == 0 && r.TXBytes == 0 {
+			continue
+		}
+		k := pendingKey{hourTS: r.HourTS, app: r.AppName, iface: r.Iface}
+		acc := d.pending[k]
+		acc.HourTS = r.HourTS
+		acc.AppName = r.AppName
+		acc.Iface = r.Iface
+		acc.RXBytes += r.RXBytes
+		acc.TXBytes += r.TXBytes
+		d.pending[k] = acc
+
+		samples = append(samples, ipc.LiveSample{
+			App:     r.AppName,
+			Iface:   r.Iface,
+			RXBytes: r.RXBytes,
+			TXBytes: r.TXBytes,
+		})
+	}
+	bc := d.liveBroadcast
+	d.mu.Unlock()
+
+	if bc != nil {
+		bc(ipc.LiveTick{
+			Timestamp: now,
+			Samples:   samples,
+		})
+	}
+	return nil
+}
+
+func (d *Daemon) flushOnce(ctx context.Context) error {
+	now := d.now()
+	records, err := d.src.Flush(now)
+	if err != nil {
+		return err
+	}
+
+	d.mu.Lock()
+	for _, r := range records {
+		if r.RXBytes == 0 && r.TXBytes == 0 {
+			continue
+		}
+		k := pendingKey{hourTS: r.HourTS, app: r.AppName, iface: r.Iface}
+		acc := d.pending[k]
+		acc.HourTS = r.HourTS
+		acc.AppName = r.AppName
+		acc.Iface = r.Iface
+		acc.RXBytes += r.RXBytes
+		acc.TXBytes += r.TXBytes
+		d.pending[k] = acc
+	}
+
+	merged := make([]storage.TrafficRecord, 0, len(d.pending))
+	for _, rec := range d.pending {
+		merged = append(merged, rec)
+	}
+	clear(d.pending)
+	t := now
+	d.lastFlushAt = &t
+	d.mu.Unlock()
+
+	if len(merged) == 0 {
 		return nil
 	}
-	return d.sink.UpsertBatch(ctx, records)
+	return d.sink.UpsertBatch(ctx, merged)
 }
 
 func (d *Daemon) pruneOnce(ctx context.Context) {
