@@ -33,12 +33,20 @@ func newStatusCmd(out io.Writer, opts *rootOptions) *cobra.Command {
 		Use:   "status",
 		Short: "Show netlogd status, kernel BTF support, database size, and drop counters",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			format, err := resolveFormat(cmd, opts)
+			if err != nil {
+				return err
+			}
+			if format == "csv" {
+				return usageErr(fmt.Errorf("--format csv is not supported for status"))
+			}
+
 			dbPath := opts.DBPath
 			if dbPath == "" {
-				explicit := cmd.Flags().Changed("config")
-				cfg, err := config.LoadOrDefault(opts.ConfigPath, explicit)
+				cfgPath, explicit := resolveConfigPath(cmd, opts)
+				cfg, err := config.LoadOrDefault(cfgPath, explicit)
 				if err != nil {
-					return err
+					return usageErr(err)
 				}
 				dbPath = cfg.Storage.DBPath
 			}
@@ -62,10 +70,16 @@ func newStatusCmd(out io.Writer, opts *rootOptions) *cobra.Command {
 				rep.Daemon = st
 			}
 
-			if opts.JSONOut {
+			if format == "json" {
 				enc := json.NewEncoder(out)
 				enc.SetIndent("", "  ")
-				return enc.Encode(rep)
+				if err := enc.Encode(rep); err != nil {
+					return err
+				}
+				if !rep.Daemon.Running {
+					return daemonErr(fmt.Errorf("netlogd is unreachable (%s)", rep.SocketErr))
+				}
+				return nil
 			}
 
 			fmt.Fprintf(out, "Daemon:         ")
@@ -85,6 +99,9 @@ func newStatusCmd(out io.Writer, opts *rootOptions) *cobra.Command {
 			fmt.Fprintf(out, "Database:       %s (%d bytes, WAL %d bytes)\n",
 				rep.DBPath, rep.DBSizeBytes, rep.WALSizeBytes)
 			fmt.Fprintf(out, "Group 'netlog': %v\n", rep.InNetlogGrp)
+			if !rep.Daemon.Running {
+				return daemonErr(fmt.Errorf("netlogd is unreachable (%s)", rep.SocketErr))
+			}
 			return nil
 		},
 	}

@@ -36,18 +36,26 @@ func newDoctorCmd(out io.Writer, opts *rootOptions) *cobra.Command {
 		Use:   "doctor",
 		Short: "Diagnose kernel BTF, netlogd socket, group membership, and database health",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			format, err := resolveFormat(cmd, opts)
+			if err != nil {
+				return err
+			}
+			if format == "csv" {
+				return usageErr(fmt.Errorf("--format csv is not supported for doctor"))
+			}
+
 			dbPath := opts.DBPath
 			if dbPath == "" {
-				explicit := cmd.Flags().Changed("config")
-				cfg, err := config.LoadOrDefault(opts.ConfigPath, explicit)
+				cfgPath, explicit := resolveConfigPath(cmd, opts)
+				cfg, err := config.LoadOrDefault(cfgPath, explicit)
 				if err != nil {
-					return err
+					return usageErr(err)
 				}
 				dbPath = cfg.Storage.DBPath
 			}
 
 			rep := runDoctorChecks(cmd.Context(), sockPath, dbPath)
-			if opts.JSONOut {
+			if format == "json" {
 				enc := json.NewEncoder(out)
 				enc.SetIndent("", "  ")
 				return enc.Encode(rep)

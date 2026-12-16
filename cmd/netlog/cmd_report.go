@@ -9,46 +9,58 @@ import (
 	"github.com/spf13/cobra"
 )
 
+func runToday(cmd *cobra.Command, nowFn func() time.Time, out io.Writer, opts *rootOptions, f filterOptions, chart bool) error {
+	format, err := resolveFormat(cmd, opts)
+	if err != nil {
+		return err
+	}
+
+	store, err := openDB(cmd, opts)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+
+	period := report.TodayPeriod(nowFn())
+	summary, err := report.QuerySummaryWithOptions(cmd.Context(), store.DB(), period, report.QueryOptions{
+		Limit:  f.Limit,
+		Iface:  f.Iface,
+		Scope:  f.Scope,
+		Proto:  f.Proto,
+		SortBy: f.SortBy,
+	})
+	if err != nil {
+		return usageErrIfValidation(err)
+	}
+
+	return report.WriteSummaryWithOptions(out, summary, format, resolveFormatOptions(out, opts, chart))
+}
+
+func usageErrIfValidation(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if len(msg) >= 7 && msg[:7] == "invalid" {
+		return usageErr(err)
+	}
+	return err
+}
+
 func newTodayCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobra.Command {
-	var limit int
-	var iface string
-	var scope string
-	var proto string
+	var f filterOptions
 	var chart bool
 
 	cmd := &cobra.Command{
 		Use:   "today",
-		Short: "Report network usage for today",
+		Short: "Quick summary of today's network usage",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			format, err := resolveFormat(opts)
-			if err != nil {
-				return err
-			}
-
-			store, err := openDB(cmd, opts)
-			if err != nil {
-				return err
-			}
-			defer store.Close()
-
-			period := report.TodayPeriod(nowFn())
-			summary, err := report.QuerySummaryWithFilters(cmd.Context(), store.DB(), period, limit, iface, scope, proto)
-			if err != nil {
-				return err
-			}
-
-			return report.WriteSummaryWithOptions(out, summary, format, report.FormatOptions{
-				RawBytes: opts.RawBytes,
-				Chart:    chart,
-			})
+			return runToday(cmd, nowFn, out, opts, f, chart)
 		},
 	}
 
-	cmd.Flags().IntVar(&limit, "limit", 0, "limit number of top apps shown")
-	cmd.Flags().StringVar(&iface, "iface", "", "filter by network interface name (e.g. wlan0, eth0)")
-	cmd.Flags().StringVar(&scope, "scope", "wan", "traffic scope: wan, lan, or all")
-	cmd.Flags().StringVar(&proto, "proto", "all", "protocol filter: tcp, udp, or all")
-	cmd.Flags().BoolVar(&chart, "chart", false, "include percentage share bars in table output")
+	addFilterFlags(cmd, &f, true)
+	cmd.Flags().BoolVarP(&chart, "chart", "c", false, "include percentage share bars in table output")
 	return cmd
 }
 
@@ -57,17 +69,15 @@ func newReportCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cob
 	var month string
 	var from string
 	var to string
-	var limit int
-	var iface string
-	var scope string
-	var proto string
+	var last string
+	var f filterOptions
 	var chart bool
 
 	cmd := &cobra.Command{
 		Use:   "report",
-		Short: "Report network usage over a specified period",
+		Short: "Report network usage over a specified time period",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			format, err := resolveFormat(opts)
+			format, err := resolveFormat(cmd, opts)
 			if err != nil {
 				return err
 			}
@@ -75,6 +85,7 @@ func newReportCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cob
 			hasDays := days > 0
 			hasMonth := month != ""
 			hasRange := from != "" || to != ""
+			hasLast := last != ""
 
 			activeModes := 0
 			if hasDays {
@@ -86,13 +97,16 @@ func newReportCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cob
 			if hasRange {
 				activeModes++
 			}
+			if hasLast {
+				activeModes++
+			}
 
 			if activeModes > 1 {
-				return fmt.Errorf("specify only one of --days, --month, or --from/--to")
+				return usageErr(fmt.Errorf("specify only one of --days, --month, --last, or --from/--to"))
 			}
 
 			if (from != "") != (to != "") {
-				return fmt.Errorf("both --from and --to are required together")
+				return usageErr(fmt.Errorf("both --from and --to are required together"))
 			}
 
 			now := nowFn()
@@ -104,11 +118,13 @@ func newReportCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cob
 				period, err = report.DaysPeriod(now, days)
 			} else if hasMonth {
 				period, err = report.MonthPeriod(month, loc)
+			} else if hasLast {
+				period, err = report.LastPeriod(now, last)
 			} else {
 				period, err = report.DateRangePeriod(from, to, loc)
 			}
 			if err != nil {
-				return err
+				return usageErr(err)
 			}
 
 			store, err := openDB(cmd, opts)
@@ -117,15 +133,18 @@ func newReportCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cob
 			}
 			defer store.Close()
 
-			summary, err := report.QuerySummaryWithFilters(cmd.Context(), store.DB(), period, limit, iface, scope, proto)
+			summary, err := report.QuerySummaryWithOptions(cmd.Context(), store.DB(), period, report.QueryOptions{
+				Limit:  f.Limit,
+				Iface:  f.Iface,
+				Scope:  f.Scope,
+				Proto:  f.Proto,
+				SortBy: f.SortBy,
+			})
 			if err != nil {
-				return err
+				return usageErrIfValidation(err)
 			}
 
-			return report.WriteSummaryWithOptions(out, summary, format, report.FormatOptions{
-				RawBytes: opts.RawBytes,
-				Chart:    chart,
-			})
+			return report.WriteSummaryWithOptions(out, summary, format, resolveFormatOptions(out, opts, chart))
 		},
 	}
 
@@ -133,11 +152,9 @@ func newReportCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cob
 	cmd.Flags().StringVar(&month, "month", "", "report over a specific month (YYYY-MM)")
 	cmd.Flags().StringVar(&from, "from", "", "start date for custom range (YYYY-MM-DD)")
 	cmd.Flags().StringVar(&to, "to", "", "end date for custom range (YYYY-MM-DD)")
-	cmd.Flags().IntVar(&limit, "limit", 0, "limit number of top apps shown")
-	cmd.Flags().StringVar(&iface, "iface", "", "filter by network interface name (e.g. wlan0, eth0)")
-	cmd.Flags().StringVar(&scope, "scope", "wan", "traffic scope: wan, lan, or all")
-	cmd.Flags().StringVar(&proto, "proto", "all", "protocol filter: tcp, udp, or all")
-	cmd.Flags().BoolVar(&chart, "chart", false, "include percentage share bars in table output")
+	cmd.Flags().StringVar(&last, "last", "", "relative lookback duration (e.g. 24h, 7d, 30d)")
+	addFilterFlags(cmd, &f, true)
+	cmd.Flags().BoolVarP(&chart, "chart", "c", false, "include percentage share bars in table output")
 
 	return cmd
 }

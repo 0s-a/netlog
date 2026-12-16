@@ -95,38 +95,41 @@ Log out and back in (or run `newgrp netlog`) to query without `sudo`.
 
 ## CLI Usage
 
+Running `netlog` with no subcommand shows today's summary (`netlog today`).
+
 ```bash
-# Today's usage (all interfaces or filtered by interface)
-netlog today
-netlog today --limit 10
-netlog today --iface wlan0
-netlog today --scope all        # wan (default), lan, or all (when track_lan = true)
+# Today's usage (all interfaces or filtered)
+netlog
+netlog today -n 10 -c
+netlog today -i wlan0 -s all    # scope: wan (default), lan, or all
 
 # Historical reports (default: last 7 days)
-netlog report --days 30
+netlog report --last 24h
+netlog report --days 30 -S rx   # sort: total (default), rx, tx, or name
 netlog report --month 2026-12
-netlog report --from 2026-12-01 --to 2026-12-08 --iface eth0
+netlog report --from 2026-12-01 --to 2026-12-08 -i eth0
 
 # Per-application timeline
-netlog app firefox-esr --by day
-netlog app curl --days 30 --by hour --iface wlan0
+netlog app firefox-esr --by day -c
+netlog app curl --last 7d --by hour -i wlan0
 
-# Live throughput monitor (netlog top / netlog live) & daemon diagnostics
-netlog top
-netlog live --iface wlan0 --stream
-netlog status
+# Live throughput monitor (alias: live) & daemon diagnostics
+netlog top -p udp -n 5
+netlog top -i wlan0 --interval 2s --stream
+netlog status -f json
 netlog doctor
 
-# Shell completion (bash, zsh, fish)
+# Shell completion (bash, zsh, fish) & man pages
 netlog completion bash > /etc/bash_completion.d/netlog
+make man                        # generates roff man pages in bin/man/
 
-# Export, chart & protocol flags
-netlog today --chart
-netlog today --proto tcp --scope all
-netlog report --days 30 --csv > usage.csv
-netlog today --json
-netlog today --bytes
+# Export & scripting flags (also respects NETLOG_FORMAT, NETLOG_CONFIG, NO_COLOR)
+netlog today -p tcp -s all
+netlog report --days 30 -f csv --no-header > usage.csv
+netlog today -f json -b
 ```
+
+Exit codes: `0` success, `1` general/database error, `2` usage/config error, `3` `netlogd` unreachable.
 
 ---
 

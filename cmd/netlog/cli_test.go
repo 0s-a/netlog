@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -55,7 +56,7 @@ func TestCLI_TodayJSON(t *testing.T) {
 	nowFn := func() time.Time { return time.Now() }
 
 	rootCmd := NewRootCmd(nowFn, &buf)
-	rootCmd.SetArgs([]string{"today", "--db", dbPath, "--json"})
+	rootCmd.SetArgs([]string{"today", "--db", dbPath, "-f", "json"})
 
 	if err := rootCmd.Execute(); err != nil {
 		t.Fatalf("today command failed: %v", err)
@@ -77,7 +78,7 @@ func TestCLI_ReportCSV(t *testing.T) {
 	nowFn := func() time.Time { return time.Now() }
 
 	rootCmd := NewRootCmd(nowFn, &buf)
-	rootCmd.SetArgs([]string{"report", "--db", dbPath, "--days", "7", "--csv"})
+	rootCmd.SetArgs([]string{"report", "--db", dbPath, "--days", "7", "--format", "csv"})
 
 	if err := rootCmd.Execute(); err != nil {
 		t.Fatalf("report command failed: %v", err)
@@ -98,7 +99,7 @@ func TestCLI_AppHourlyJSON(t *testing.T) {
 	nowFn := func() time.Time { return time.Now() }
 
 	rootCmd := NewRootCmd(nowFn, &buf)
-	rootCmd.SetArgs([]string{"app", "firefox", "--db", dbPath, "--by", "hour", "--json"})
+	rootCmd.SetArgs([]string{"app", "firefox", "--db", dbPath, "--by", "hour", "-f", "json"})
 
 	if err := rootCmd.Execute(); err != nil {
 		t.Fatalf("app command failed: %v", err)
@@ -118,18 +119,20 @@ func TestCLI_FlagValidationErrors(t *testing.T) {
 	var buf bytes.Buffer
 	nowFn := func() time.Time { return time.Now() }
 
-	// Test conflicting --json and --csv
+	// Test invalid --format returns exitUsage (2)
 	rootCmd := NewRootCmd(nowFn, &buf)
-	rootCmd.SetArgs([]string{"today", "--json", "--csv"})
-	if err := rootCmd.Execute(); err == nil {
-		t.Fatal("expected error for conflicting --json and --csv, got nil")
+	rootCmd.SetArgs([]string{"today", "-f", "xml"})
+	err := rootCmd.Execute()
+	if err == nil || exitCodeFor(err) != exitUsage {
+		t.Fatalf("expected exitUsage (2) for invalid --format, got err=%v code=%d", err, exitCodeFor(err))
 	}
 
-	// Test conflicting --days and --month in report
+	// Test conflicting --days and --month in report returns exitUsage (2)
 	rootCmd2 := NewRootCmd(nowFn, &buf)
 	rootCmd2.SetArgs([]string{"report", "--days", "7", "--month", "2026-12"})
-	if err := rootCmd2.Execute(); err == nil {
-		t.Fatal("expected error for conflicting --days and --month, got nil")
+	err2 := rootCmd2.Execute()
+	if err2 == nil || exitCodeFor(err2) != exitUsage {
+		t.Fatalf("expected exitUsage (2) for conflicting --days and --month, got err=%v code=%d", err2, exitCodeFor(err2))
 	}
 }
 
@@ -175,12 +178,12 @@ func TestLiveSession_RenderTickAndCumulativeSession(t *testing.T) {
 func TestCLI_TopAliasRegistered(t *testing.T) {
 	var buf bytes.Buffer
 	rootCmd := NewRootCmd(time.Now, &buf)
-	cmd, _, err := rootCmd.Find([]string{"top"})
+	cmd, _, err := rootCmd.Find([]string{"live"})
 	if err != nil {
-		t.Fatalf("Find(top): %v", err)
+		t.Fatalf("Find(live): %v", err)
 	}
-	if cmd == nil || cmd.Name() != "live" {
-		t.Fatalf("expected 'top' alias to resolve to 'live', got %v", cmd)
+	if cmd == nil || cmd.Name() != "top" {
+		t.Fatalf("expected 'live' alias to resolve to 'top', got %v", cmd)
 	}
 }
 
@@ -190,7 +193,7 @@ func TestCLI_DoctorJSON(t *testing.T) {
 
 	var buf bytes.Buffer
 	rootCmd := NewRootCmd(time.Now, &buf)
-	rootCmd.SetArgs([]string{"doctor", "--db", dbPath, "--socket", missingSock, "--json"})
+	rootCmd.SetArgs([]string{"doctor", "--db", dbPath, "--socket", missingSock, "-f", "json"})
 
 	if err := rootCmd.Execute(); err != nil {
 		t.Fatalf("doctor --json failed: %v", err)
@@ -259,7 +262,7 @@ func TestCLI_ScopeFiltering(t *testing.T) {
 	runToday := func(scope string) report.SummaryReport {
 		var out bytes.Buffer
 		cmd := NewRootCmd(time.Now, &out)
-		cmd.SetArgs([]string{"today", "--db", dbPath, "--scope", scope, "--json"})
+		cmd.SetArgs([]string{"today", "--db", dbPath, "--scope", scope, "-f", "json"})
 		if err := cmd.Execute(); err != nil {
 			t.Fatalf("today --scope %s failed: %v", scope, err)
 		}
@@ -319,7 +322,7 @@ func TestCLI_ProtoAndChart(t *testing.T) {
 
 	out.Reset()
 	cmdUDP := NewRootCmd(time.Now, &out)
-	cmdUDP.SetArgs([]string{"today", "--db", dbPath, "--proto", "udp", "--json"})
+	cmdUDP.SetArgs([]string{"today", "--db", dbPath, "--proto", "udp", "-f", "json"})
 	if err := cmdUDP.Execute(); err != nil {
 		t.Fatalf("today --proto udp --json failed: %v", err)
 	}
@@ -329,5 +332,94 @@ func TestCLI_ProtoAndChart(t *testing.T) {
 	}
 	if rep.Total.TotalBytes != 500 {
 		t.Fatalf("expected 500 UDP bytes, got %d", rep.Total.TotalBytes)
+	}
+}
+
+func TestCLI_HelpGroupsAndDefaultToday(t *testing.T) {
+	var helpBuf bytes.Buffer
+	rootCmd := NewRootCmd(time.Now, &helpBuf)
+	rootCmd.SetOut(&helpBuf)
+	rootCmd.SetArgs([]string{"--help"})
+	if err := rootCmd.Execute(); err != nil {
+		t.Fatalf("--help failed: %v", err)
+	}
+	help := helpBuf.String()
+	for _, g := range []string{"MONITORING", "REPORTS", "SYSTEM", "UTILITIES"} {
+		if !strings.Contains(help, g) {
+			t.Fatalf("expected help output to contain group %q, got:\n%s", g, help)
+		}
+	}
+
+	dbPath := seedTestDB(t)
+	var out bytes.Buffer
+	defCmd := NewRootCmd(time.Now, &out)
+	defCmd.SetArgs([]string{"--db", dbPath, "-f", "json"})
+	if err := defCmd.Execute(); err != nil {
+		t.Fatalf("default root command failed: %v", err)
+	}
+	var rep report.SummaryReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatalf("unmarshal default root output: %v", err)
+	}
+	if len(rep.Apps) != 2 {
+		t.Fatalf("expected 2 apps from default root today summary, got %d", len(rep.Apps))
+	}
+}
+
+func TestCLI_SortLastNoHeaderAndEnv(t *testing.T) {
+	dbPath := seedTestDB(t)
+
+	var out bytes.Buffer
+	cmd := NewRootCmd(time.Now, &out)
+	cmd.SetArgs([]string{"report", "--db", dbPath, "--last", "24h", "-S", "name", "-f", "csv", "--no-header"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("report --last 24h failed: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 CSV rows without header, got %d: %q", len(lines), out.String())
+	}
+	if !strings.HasPrefix(lines[0], "curl,") || !strings.HasPrefix(lines[1], "firefox,") {
+		t.Fatalf("expected alphabetical name sort (curl, firefox), got %v", lines)
+	}
+
+	t.Setenv("NETLOG_FORMAT", "json")
+	out.Reset()
+	envCmd := NewRootCmd(time.Now, &out)
+	envCmd.SetArgs([]string{"today", "--db", dbPath})
+	if err := envCmd.Execute(); err != nil {
+		t.Fatalf("today with NETLOG_FORMAT=json failed: %v", err)
+	}
+	var rep report.SummaryReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatalf("expected JSON from NETLOG_FORMAT=json, got %q: %v", out.String(), err)
+	}
+}
+
+func TestCLI_StatusExitCodeAndManPages(t *testing.T) {
+	dbPath := seedTestDB(t)
+	missingSock := filepath.Join(t.TempDir(), "missing.sock")
+
+	var out bytes.Buffer
+	statusCmd := NewRootCmd(time.Now, &out)
+	statusCmd.SetArgs([]string{"status", "--db", dbPath, "--socket", missingSock, "-f", "json"})
+	err := statusCmd.Execute()
+	if err == nil || exitCodeFor(err) != exitDaemonUnavailable {
+		t.Fatalf("expected exitDaemonUnavailable (3) for unreachable socket, got err=%v code=%d", err, exitCodeFor(err))
+	}
+
+	manDir := filepath.Join(t.TempDir(), "man")
+	out.Reset()
+	manCmd := NewRootCmd(time.Now, &out)
+	manCmd.SetArgs([]string{"man", "--dir", manDir})
+	if err := manCmd.Execute(); err != nil {
+		t.Fatalf("man command failed: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(manDir, "netlog.1"))
+	if err != nil {
+		t.Fatalf("expected netlog.1 to be generated: %v", err)
+	}
+	if !strings.Contains(string(data), ".SH NAME") {
+		t.Fatalf("expected roff .SH NAME in netlog.1, got %q", string(data))
 	}
 }

@@ -15,6 +15,8 @@ import (
 type FormatOptions struct {
 	RawBytes bool
 	Chart    bool
+	NoHeader bool
+	NoColor  bool
 }
 
 func renderBar(value, max uint64, width int) string {
@@ -69,8 +71,10 @@ func WriteSummaryWithOptions(w io.Writer, rep SummaryReport, format string, opts
 	case "csv":
 		cw := csv.NewWriter(w)
 		defer cw.Flush()
-		if err := cw.Write([]string{"app", "rx_bytes", "tx_bytes", "total_bytes"}); err != nil {
-			return err
+		if !opts.NoHeader {
+			if err := cw.Write([]string{"app", "rx_bytes", "tx_bytes", "total_bytes"}); err != nil {
+				return err
+			}
 		}
 		for _, app := range rep.Apps {
 			record := []string{
@@ -94,8 +98,10 @@ func WriteSummaryWithOptions(w io.Writer, rep SummaryReport, format string, opts
 		defer tw.Flush()
 
 		if opts.Chart {
-			if _, err := fmt.Fprintln(tw, "APP\tRX\tTX\tTOTAL\tSHARE"); err != nil {
-				return err
+			if !opts.NoHeader {
+				if _, err := fmt.Fprintln(tw, "APP\tRX\tTX\tTOTAL\tSHARE"); err != nil {
+					return err
+				}
 			}
 			for _, app := range rep.Apps {
 				pct := 0.0
@@ -129,8 +135,10 @@ func WriteSummaryWithOptions(w io.Writer, rep SummaryReport, format string, opts
 			return nil
 		}
 
-		if _, err := fmt.Fprintln(tw, "APP\tRX\tTX\tTOTAL"); err != nil {
-			return err
+		if !opts.NoHeader {
+			if _, err := fmt.Fprintln(tw, "APP\tRX\tTX\tTOTAL"); err != nil {
+				return err
+			}
 		}
 		for _, app := range rep.Apps {
 			if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n",
@@ -174,8 +182,10 @@ func WriteAppWithOptions(w io.Writer, rep AppReport, format string, opts FormatO
 	case "csv":
 		cw := csv.NewWriter(w)
 		defer cw.Flush()
-		if err := cw.Write([]string{"timestamp", "rx_bytes", "tx_bytes", "total_bytes"}); err != nil {
-			return err
+		if !opts.NoHeader {
+			if err := cw.Write([]string{"timestamp", "rx_bytes", "tx_bytes", "total_bytes"}); err != nil {
+				return err
+			}
 		}
 		for _, pt := range rep.Points {
 			tsStr := pt.Timestamp.Format(timeFormat(rep.GroupBy))
@@ -206,12 +216,16 @@ func WriteAppWithOptions(w io.Writer, rep AppReport, format string, opts FormatO
 					maxPt = pt.TotalBytes
 				}
 			}
-			if _, err := fmt.Fprintln(tw, "TIMESTAMP\tRX\tTX\tTOTAL\tTREND"); err != nil {
-				return err
+			if !opts.NoHeader {
+				if _, err := fmt.Fprintln(tw, "TIMESTAMP\tRX\tTX\tTOTAL\tTREND"); err != nil {
+					return err
+				}
 			}
 		} else {
-			if _, err := fmt.Fprintln(tw, "TIMESTAMP\tRX\tTX\tTOTAL"); err != nil {
-				return err
+			if !opts.NoHeader {
+				if _, err := fmt.Fprintln(tw, "TIMESTAMP\tRX\tTX\tTOTAL"); err != nil {
+					return err
+				}
 			}
 		}
 		for _, pt := range rep.Points {

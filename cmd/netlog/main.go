@@ -4,72 +4,279 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/husam/netlog/internal/config"
+	"github.com/husam/netlog/internal/report"
 	"github.com/husam/netlog/internal/storage"
 	"github.com/spf13/cobra"
 )
 
 var Version = "v1.0.0-dev"
 
+const (
+	exitOK                = 0
+	exitErr               = 1
+	exitUsage             = 2
+	exitDaemonUnavailable = 3
+)
+
+const (
+	groupMonitoring = "monitoring"
+	groupReports    = "reports"
+	groupSystem     = "system"
+	groupUtilities  = "utilities"
+)
+
+type exitError struct {
+	code int
+	err  error
+}
+
+func (e *exitError) Error() string { return e.err.Error() }
+func (e *exitError) Unwrap() error { return e.err }
+
+func usageErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &exitError{code: exitUsage, err: err}
+}
+
+func daemonErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &exitError{code: exitDaemonUnavailable, err: err}
+}
+
+func exitCodeFor(err error) int {
+	if err == nil {
+		return exitOK
+	}
+	var ee *exitError
+	if errors.As(err, &ee) {
+		return ee.code
+	}
+	return exitErr
+}
+
+func formatCLIError(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	var hints []string
+
+	if os.IsPermission(err) || strings.Contains(strings.ToLower(msg), "permission denied") {
+		hints = append(hints, "Permission denied. Run: sudo usermod -aG netlog $USER && newgrp netlog")
+	}
+	if exitCodeFor(err) == exitDaemonUnavailable || strings.Contains(msg, ".sock") {
+		hints = append(hints, "Cannot connect to netlogd. Start it with: sudo systemctl enable --now netlogd")
+	}
+
+	if len(hints) == 0 {
+		return "Error: " + msg
+	}
+	return fmt.Sprintf("Error: %s\nHint: %s", msg, strings.Join(hints, "\nHint: "))
+}
+
 type rootOptions struct {
 	ConfigPath string
 	DBPath     string
-	JSONOut    bool
-	CSVOut     bool
+	Format     string
 	RawBytes   bool
-	Limit      int
+	NoColor    bool
+	NoHeader   bool
 }
 
-func resolveFormat(opts *rootOptions) (string, error) {
-	if opts.JSONOut && opts.CSVOut {
-		return "", errors.New("--json and --csv cannot be used together")
+type filterOptions struct {
+	Iface  string
+	Scope  string
+	Proto  string
+	Limit  int
+	SortBy string
+}
+
+func isTTY(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
 	}
-	if opts.JSONOut {
-		return "json", nil
+	info, err := f.Stat()
+	if err != nil {
+		return false
 	}
-	if opts.CSVOut {
-		return "csv", nil
+	return (info.Mode() & os.ModeCharDevice) != 0
+}
+
+func resolveConfigPath(cmd *cobra.Command, opts *rootOptions) (path string, explicit bool) {
+	if cmd.Flags().Changed("config") {
+		return opts.ConfigPath, true
 	}
-	return "table", nil
+	if envPath := strings.TrimSpace(os.Getenv("NETLOG_CONFIG")); envPath != "" {
+		return envPath, true
+	}
+	return opts.ConfigPath, false
+}
+
+func resolveFormat(cmd *cobra.Command, opts *rootOptions) (string, error) {
+	format := opts.Format
+	if !cmd.Flags().Changed("format") {
+		if envFmt := strings.TrimSpace(os.Getenv("NETLOG_FORMAT")); envFmt != "" {
+			format = envFmt
+		}
+	}
+	format = strings.ToLower(strings.TrimSpace(format))
+	switch format {
+	case "", "table":
+		return "table", nil
+	case "json", "csv":
+		return format, nil
+	default:
+		return "", usageErr(fmt.Errorf("invalid --format %q: must be table, json, or csv", format))
+	}
+}
+
+func resolveNoColor(out io.Writer, opts *rootOptions) bool {
+	if opts.NoColor || os.Getenv("NO_COLOR") != "" {
+		return true
+	}
+	return !isTTY(out)
+}
+
+func resolveFormatOptions(out io.Writer, opts *rootOptions, chart bool) report.FormatOptions {
+	return report.FormatOptions{
+		RawBytes: opts.RawBytes,
+		Chart:    chart,
+		NoHeader: opts.NoHeader,
+		NoColor:  resolveNoColor(out, opts),
+	}
 }
 
 func openDB(cmd *cobra.Command, opts *rootOptions) (*storage.Store, error) {
 	if opts.DBPath != "" {
 		return storage.OpenReadOnly(opts.DBPath)
 	}
-	explicit := cmd.Flags().Changed("config")
-	cfg, err := config.LoadOrDefault(opts.ConfigPath, explicit)
+	cfgPath, explicit := resolveConfigPath(cmd, opts)
+	cfg, err := config.LoadOrDefault(cfgPath, explicit)
 	if err != nil {
-		return nil, err
+		return nil, usageErr(err)
 	}
 	return storage.OpenReadOnly(cfg.Storage.DBPath)
+}
+
+func addFilterFlags(cmd *cobra.Command, f *filterOptions, withLimitAndSort bool) {
+	cmd.Flags().StringVarP(&f.Iface, "iface", "i", "", "filter by network interface name (e.g. wlan0, eth0)")
+	cmd.Flags().StringVarP(&f.Scope, "scope", "s", "wan", "traffic scope: wan, lan, or all")
+	cmd.Flags().StringVarP(&f.Proto, "proto", "p", "all", "protocol filter: all, tcp, or udp")
+	if withLimitAndSort {
+		cmd.Flags().IntVarP(&f.Limit, "limit", "n", 0, "limit number of top apps shown")
+		cmd.Flags().StringVarP(&f.SortBy, "sort", "S", "total", "sort order: total, rx, tx, or name")
+		_ = cmd.RegisterFlagCompletionFunc("sort", completeFixedValues("total", "rx", "tx", "name"))
+	}
+
+	_ = cmd.RegisterFlagCompletionFunc("iface", completeInterfaces)
+	_ = cmd.RegisterFlagCompletionFunc("scope", completeFixedValues("wan", "lan", "all"))
+	_ = cmd.RegisterFlagCompletionFunc("proto", completeFixedValues("all", "tcp", "udp"))
+}
+
+func completeFixedValues(vals ...string) func(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective) {
+	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		return vals, cobra.ShellCompDirectiveNoFileComp
+	}
+}
+
+func completeInterfaces(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	names := make([]string, 0, len(ifaces))
+	for _, ifc := range ifaces {
+		if strings.HasPrefix(ifc.Name, toComplete) {
+			names = append(names, ifc.Name)
+		}
+	}
+	return names, cobra.ShellCompDirectiveNoFileComp
 }
 
 func NewRootCmd(now func() time.Time, out io.Writer) *cobra.Command {
 	opts := &rootOptions{}
 
 	rootCmd := &cobra.Command{
-		Use:   "netlog",
-		Short: "Netlog network usage monitor and reporter",
+		Use:                        "netlog",
+		Short:                      "Lightweight per-app network bandwidth monitor (eBPF)",
+		SuggestionsMinimumDistance: 2,
+		SilenceErrors:              true,
+		SilenceUsage:               true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runToday(cmd, now, out, opts, filterOptions{
+				Scope:  "wan",
+				Proto:  "all",
+				SortBy: "total",
+			}, false)
+		},
 	}
 
-	rootCmd.PersistentFlags().StringVar(&opts.ConfigPath, "config", config.DefaultPath, "path to config file")
-	rootCmd.PersistentFlags().StringVar(&opts.DBPath, "db", "", "path to SQLite database (overrides config)")
-	rootCmd.PersistentFlags().BoolVar(&opts.JSONOut, "json", false, "output in JSON format")
-	rootCmd.PersistentFlags().BoolVar(&opts.CSVOut, "csv", false, "output in CSV format")
-	rootCmd.PersistentFlags().BoolVar(&opts.RawBytes, "bytes", false, "output raw byte counts instead of human-readable units")
+	rootCmd.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
+		return usageErr(err)
+	})
 
-	rootCmd.AddCommand(newTodayCmd(now, out, opts))
-	rootCmd.AddCommand(newReportCmd(now, out, opts))
-	rootCmd.AddCommand(newAppCmd(now, out, opts))
-	rootCmd.AddCommand(newStatusCmd(out, opts))
-	rootCmd.AddCommand(newLiveCmd(out, opts))
-	rootCmd.AddCommand(newDoctorCmd(out, opts))
-	rootCmd.AddCommand(newCompletionCmd(out))
-	rootCmd.AddCommand(newVersionCmd(out))
+	rootCmd.AddGroup(
+		&cobra.Group{ID: groupMonitoring, Title: "MONITORING"},
+		&cobra.Group{ID: groupReports, Title: "REPORTS"},
+		&cobra.Group{ID: groupSystem, Title: "SYSTEM"},
+		&cobra.Group{ID: groupUtilities, Title: "UTILITIES"},
+	)
+
+	rootCmd.PersistentFlags().StringVarP(&opts.Format, "format", "f", "table", "output format: table, json, or csv")
+	rootCmd.PersistentFlags().BoolVarP(&opts.RawBytes, "bytes", "b", false, "output raw byte counts instead of human-readable units")
+	rootCmd.PersistentFlags().StringVarP(&opts.ConfigPath, "config", "C", config.DefaultPath, "path to config file")
+	rootCmd.PersistentFlags().StringVar(&opts.DBPath, "db", "", "path to SQLite database (overrides config)")
+	rootCmd.PersistentFlags().BoolVar(&opts.NoColor, "no-color", false, "disable colored output (also respects NO_COLOR)")
+	rootCmd.PersistentFlags().BoolVar(&opts.NoHeader, "no-header", false, "omit header row in table and csv output")
+
+	_ = rootCmd.RegisterFlagCompletionFunc("format", completeFixedValues("table", "json", "csv"))
+
+	topCmd := newLiveCmd(out, opts)
+	topCmd.GroupID = groupMonitoring
+
+	todayCmd := newTodayCmd(now, out, opts)
+	todayCmd.GroupID = groupReports
+
+	reportCmd := newReportCmd(now, out, opts)
+	reportCmd.GroupID = groupReports
+
+	appCmd := newAppCmd(now, out, opts)
+	appCmd.GroupID = groupReports
+
+	statusCmd := newStatusCmd(out, opts)
+	statusCmd.GroupID = groupSystem
+
+	doctorCmd := newDoctorCmd(out, opts)
+	doctorCmd.GroupID = groupSystem
+
+	completionCmd := newCompletionCmd(out)
+	completionCmd.GroupID = groupUtilities
+
+	versionCmd := newVersionCmd(out)
+	versionCmd.GroupID = groupUtilities
+
+	rootCmd.AddCommand(
+		topCmd,
+		todayCmd,
+		reportCmd,
+		appCmd,
+		statusCmd,
+		doctorCmd,
+		completionCmd,
+		versionCmd,
+		newManCmd(out),
+	)
 
 	return rootCmd
 }
@@ -88,6 +295,7 @@ func newVersionCmd(out io.Writer) *cobra.Command {
 func main() {
 	rootCmd := NewRootCmd(time.Now, os.Stdout)
 	if err := rootCmd.Execute(); err != nil {
-		os.Exit(1)
+		fmt.Fprintln(os.Stderr, formatCLIError(err))
+		os.Exit(exitCodeFor(err))
 	}
 }

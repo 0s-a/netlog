@@ -8,6 +8,7 @@ import (
 	"sort"
 	"syscall"
 	"text/tabwriter"
+	"time"
 
 	"github.com/husam/netlog/internal/ipc"
 	"github.com/husam/netlog/internal/report"
@@ -16,40 +17,91 @@ import (
 
 func newLiveCmd(out io.Writer, opts *rootOptions) *cobra.Command {
 	var sockPath string
-	var iface string
-	var scope string
-	var proto string
-	var limit int
+	var f filterOptions
+	var interval time.Duration
 	var stream bool
 
 	cmd := &cobra.Command{
-		Use:     "live",
-		Aliases: []string{"top"},
+		Use:     "top",
+		Aliases: []string{"live"},
 		Short:   "Show live per-application network throughput from netlogd",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if scope != "wan" && scope != "lan" && scope != "all" {
-				return fmt.Errorf("invalid --scope %q: must be 'wan', 'lan', or 'all'", scope)
+			format, err := resolveFormat(cmd, opts)
+			if err != nil {
+				return err
 			}
-			if proto != "all" && proto != "tcp" && proto != "udp" {
-				return fmt.Errorf("invalid --proto %q: must be 'tcp', 'udp', or 'all'", proto)
+			if format == "csv" {
+				return usageErr(fmt.Errorf("--format csv is not supported for top"))
 			}
+			if f.Scope != "wan" && f.Scope != "lan" && f.Scope != "all" {
+				return usageErr(fmt.Errorf("invalid --scope %q: must be 'wan', 'lan', or 'all'", f.Scope))
+			}
+			if f.Proto != "all" && f.Proto != "tcp" && f.Proto != "udp" {
+				return usageErr(fmt.Errorf("invalid --proto %q: must be 'tcp', 'udp', or 'all'", f.Proto))
+			}
+			if f.SortBy != "" && f.SortBy != "total" && f.SortBy != "rx" && f.SortBy != "tx" && f.SortBy != "name" {
+				return usageErr(fmt.Errorf("invalid --sort %q: must be 'total', 'rx', 'tx', or 'name'", f.SortBy))
+			}
+			if interval < time.Second {
+				return usageErr(fmt.Errorf("invalid --interval %s: must be at least 1s", interval))
+			}
+
+			effectiveStream := stream || !isTTY(out)
+
 			ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
 			defer stop()
 
-			state := newLiveSession(iface, scope, limit, stream, opts.RawBytes, opts.JSONOut)
-			state.proto = proto
-			return ipc.StreamLive(ctx, sockPath, func(tick ipc.LiveTick) error {
-				return state.RenderTick(out, tick)
-			})
+			state := newLiveSession(f.Iface, f.Scope, f.Limit, effectiveStream, opts.RawBytes, format == "json")
+			state.proto = f.Proto
+			state.sortBy = f.SortBy
+			state.noHeader = opts.NoHeader
+
+			if interval <= time.Second {
+				if err := ipc.StreamLive(ctx, sockPath, func(tick ipc.LiveTick) error {
+					return state.RenderTick(out, tick)
+				}); err != nil {
+					return daemonErr(err)
+				}
+				return nil
+			}
+
+			bucketSec := int64(interval / time.Second)
+			var acc []ipc.LiveSample
+			var tickCount int64
+			if err := ipc.StreamLive(ctx, sockPath, func(tick ipc.LiveTick) error {
+				acc = append(acc, tick.Samples...)
+				tickCount++
+				if tickCount < bucketSec {
+					return nil
+				}
+				averaged := make([]ipc.LiveSample, len(acc))
+				for i, s := range acc {
+					averaged[i] = ipc.LiveSample{
+						App:     s.App,
+						Iface:   s.Iface,
+						IsLAN:   s.IsLAN,
+						Proto:   s.Proto,
+						RXBytes: s.RXBytes / uint64(tickCount),
+						TXBytes: s.TXBytes / uint64(tickCount),
+					}
+				}
+				acc = acc[:0]
+				tickCount = 0
+				return state.RenderTick(out, ipc.LiveTick{
+					Timestamp: tick.Timestamp,
+					Samples:   averaged,
+				})
+			}); err != nil {
+				return daemonErr(err)
+			}
+			return nil
 		},
 	}
 
 	cmd.Flags().StringVar(&sockPath, "socket", ipc.DefaultSocketPath, "path to netlogd Unix domain socket")
-	cmd.Flags().StringVar(&iface, "iface", "", "filter by network interface name (e.g. wlan0, eth0)")
-	cmd.Flags().StringVar(&scope, "scope", "wan", "traffic scope: wan, lan, or all")
-	cmd.Flags().StringVar(&proto, "proto", "all", "protocol filter: tcp, udp, or all")
-	cmd.Flags().IntVar(&limit, "limit", 0, "limit number of top apps shown")
+	cmd.Flags().DurationVar(&interval, "interval", time.Second, "display refresh interval (e.g. 1s, 2s, 5s)")
 	cmd.Flags().BoolVar(&stream, "stream", false, "append output lines instead of refreshing the terminal screen")
+	addFilterFlags(cmd, &f, true)
 	return cmd
 }
 
@@ -65,10 +117,12 @@ type liveSession struct {
 	iface        string
 	scope        string
 	proto        string
+	sortBy       string
 	limit        int
 	stream       bool
 	rawBytes     bool
 	jsonOut      bool
+	noHeader     bool
 	sessionByApp map[string]uint64
 	sessionRX    uint64
 	sessionTX    uint64
@@ -150,8 +204,21 @@ func (s *liveSession) RenderTick(out io.Writer, tick ipc.LiveTick) error {
 		})
 	}
 	sort.Slice(rows, func(i, j int) bool {
-		if rows[i].totalRate != rows[j].totalRate {
-			return rows[i].totalRate > rows[j].totalRate
+		switch s.sortBy {
+		case "rx":
+			if rows[i].rxRate != rows[j].rxRate {
+				return rows[i].rxRate > rows[j].rxRate
+			}
+		case "tx":
+			if rows[i].txRate != rows[j].txRate {
+				return rows[i].txRate > rows[j].txRate
+			}
+		case "name":
+			return rows[i].app < rows[j].app
+		default:
+			if rows[i].totalRate != rows[j].totalRate {
+				return rows[i].totalRate > rows[j].totalRate
+			}
 		}
 		if rows[i].sessionTotal != rows[j].sessionTotal {
 			return rows[i].sessionTotal > rows[j].sessionTotal
@@ -177,7 +244,9 @@ func (s *liveSession) RenderTick(out io.Writer, tick ipc.LiveTick) error {
 	)
 
 	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "APP\tRX/s\tTX/s\tTOTAL/s\tSESSION")
+	if !s.noHeader {
+		fmt.Fprintln(tw, "APP\tRX/s\tTX/s\tTOTAL/s\tSESSION")
+	}
 	for _, r := range rows {
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
 			r.app,

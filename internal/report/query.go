@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"fmt"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -102,6 +104,27 @@ func DateRangePeriod(fromStr, toStr string, loc *time.Location) (Period, error) 
 	return Period{From: from, To: to}, nil
 }
 
+// LastPeriod parses a relative duration like "24h" or "7d" into a Period ending at now.
+func LastPeriod(now time.Time, expr string) (Period, error) {
+	expr = strings.TrimSpace(strings.ToLower(expr))
+	if expr == "" {
+		return Period{}, fmt.Errorf("last duration cannot be empty")
+	}
+	if strings.HasSuffix(expr, "d") {
+		nStr := strings.TrimSuffix(expr, "d")
+		n, err := strconv.Atoi(nStr)
+		if err != nil || n <= 0 {
+			return Period{}, fmt.Errorf("invalid --last duration %q: expected e.g. 24h, 7d, 30d", expr)
+		}
+		return DaysPeriod(now, n)
+	}
+	d, err := time.ParseDuration(expr)
+	if err != nil || d <= 0 {
+		return Period{}, fmt.Errorf("invalid --last duration %q: expected e.g. 24h, 7d, 30d", expr)
+	}
+	return Period{From: now.Add(-d), To: now}, nil
+}
+
 func resolveScopeFilter(scope string) (string, []any, error) {
 	switch scope {
 	case "", "wan":
@@ -140,7 +163,86 @@ func QuerySummaryScoped(ctx context.Context, db *sql.DB, p Period, limit int, if
 	return QuerySummaryWithFilters(ctx, db, p, limit, iface, scope, "all")
 }
 
+// QueryOptions configures filtering and sorting for summary queries.
+type QueryOptions struct {
+	Limit  int
+	Iface  string
+	Scope  string
+	Proto  string
+	SortBy string
+}
+
+// SortApps sorts AppUsage rows by total, rx, tx, or name.
+func SortApps(apps []AppUsage, sortBy string) error {
+	switch sortBy {
+	case "", "total":
+		sort.Slice(apps, func(i, j int) bool {
+			if apps[i].TotalBytes != apps[j].TotalBytes {
+				return apps[i].TotalBytes > apps[j].TotalBytes
+			}
+			return apps[i].App < apps[j].App
+		})
+	case "rx":
+		sort.Slice(apps, func(i, j int) bool {
+			if apps[i].RXBytes != apps[j].RXBytes {
+				return apps[i].RXBytes > apps[j].RXBytes
+			}
+			return apps[i].App < apps[j].App
+		})
+	case "tx":
+		sort.Slice(apps, func(i, j int) bool {
+			if apps[i].TXBytes != apps[j].TXBytes {
+				return apps[i].TXBytes > apps[j].TXBytes
+			}
+			return apps[i].App < apps[j].App
+		})
+	case "name":
+		sort.Slice(apps, func(i, j int) bool {
+			return apps[i].App < apps[j].App
+		})
+	default:
+		return fmt.Errorf("invalid sort %q: must be total, rx, tx, or name", sortBy)
+	}
+	return nil
+}
+
+// ListAppNames returns distinct application names recorded in the database.
+func ListAppNames(ctx context.Context, db *sql.DB) ([]string, error) {
+	rows, err := db.QueryContext(ctx, `
+		SELECT DISTINCT app_name FROM traffic_daily
+		UNION
+		SELECT DISTINCT app_name FROM traffic_hourly
+		ORDER BY app_name ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		names = append(names, name)
+	}
+	return names, rows.Err()
+}
+
 func QuerySummaryWithFilters(ctx context.Context, db *sql.DB, p Period, limit int, iface, scope, proto string) (SummaryReport, error) {
+	return QuerySummaryWithOptions(ctx, db, p, QueryOptions{
+		Limit: limit,
+		Iface: iface,
+		Scope: scope,
+		Proto: proto,
+	})
+}
+
+func QuerySummaryWithOptions(ctx context.Context, db *sql.DB, p Period, opts QueryOptions) (SummaryReport, error) {
+	limit, iface, scope, proto := opts.Limit, opts.Iface, opts.Scope, opts.Proto
+	if err := SortApps(nil, opts.SortBy); err != nil {
+		return SummaryReport{}, err
+	}
 	scopeClause, scopeArgs, err := resolveScopeFilter(scope)
 	if err != nil {
 		return SummaryReport{}, err
@@ -232,6 +334,9 @@ func QuerySummaryWithFilters(ctx context.Context, db *sql.DB, p Period, limit in
 
 	if apps == nil {
 		apps = []AppUsage{}
+	}
+	if err := SortApps(apps, opts.SortBy); err != nil {
+		return SummaryReport{}, err
 	}
 
 	truncatedApps := apps
