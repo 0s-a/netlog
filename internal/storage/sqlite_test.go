@@ -189,7 +189,7 @@ func TestConcurrentWALReadDuringWrites(t *testing.T) {
 
 func TestUpsertBatch_SeparatesLANAndWAN(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "netlog.db")
-	store, err := OpenWrite(dbPath)
+	store, err := storage.OpenWrite(dbPath)
 	if err != nil {
 		t.Fatalf("OpenWrite: %v", err)
 	}
@@ -204,8 +204,8 @@ func TestUpsertBatch_SeparatesLANAndWAN(t *testing.T) {
 		t.Fatalf("expected schema version 4, got %d", ver)
 	}
 
-	hour := HourBucket(time.Now().UTC())
-	err = store.UpsertBatch(ctx, []TrafficRecord{
+	hour := storage.HourBucket(time.Now().UTC())
+	err = store.UpsertBatch(ctx, []storage.TrafficRecord{
 		{HourTS: hour, AppName: "rsync", Iface: "eth0", IsLAN: false, RXBytes: 100, TXBytes: 50},
 		{HourTS: hour, AppName: "rsync", Iface: "eth0", IsLAN: true, RXBytes: 5000, TXBytes: 2500},
 	})
