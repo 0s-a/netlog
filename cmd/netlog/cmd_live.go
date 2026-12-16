@@ -445,9 +445,9 @@ func (s *liveSession) buildTUIFrame(tick ipc.LiveTick, rows []liveRow, totalRX, 
 			sparkLen = 5
 		}
 
-		rxVal := padLeftVisible(formatRate(totalRX, s.rawBytes), 10)
-		txVal := padLeftVisible(formatRate(totalTX, s.rawBytes), 10)
-		totVal := padLeftVisible(formatRate(totalRX+totalTX, s.rawBytes), 10)
+		rxVal := padLeftVisible(formatRate(totalRX, s.rawBytes), 11)
+		txVal := padLeftVisible(formatRate(totalTX, s.rawBytes), 11)
+		totVal := padLeftVisible(formatRate(totalRX+totalTX, s.rawBytes), 11)
 		peakVal := formatRate(s.peakTotal, s.rawBytes)
 
 		rxSpark := renderSparkline(s.rxHistory, sparkLen)
@@ -507,9 +507,9 @@ func (s *liveSession) buildTUIFrame(tick ipc.LiveTick, rows []liveRow, totalRX, 
 		if showSessionCols {
 			hdr = fmt.Sprintf(" %s  %s  %s  %s  %s  %s  %s",
 				padRightVisible("APP", appColW),
-				padLeftVisible("RX/s", 10),
-				padLeftVisible("TX/s", 10),
-				padLeftVisible("TOTAL/s", 10),
+				padLeftVisible("RX/s", 11),
+				padLeftVisible("TX/s", 11),
+				padLeftVisible("TOTAL/s", 11),
 				padRightVisible("ACTIVITY", activityWidth),
 				padLeftVisible("SESSION RX", 10),
 				padLeftVisible("SESSION TX", 10),
@@ -517,9 +517,9 @@ func (s *liveSession) buildTUIFrame(tick ipc.LiveTick, rows []liveRow, totalRX, 
 		} else {
 			hdr = fmt.Sprintf(" %s  %s  %s  %s  %s",
 				padRightVisible("APP", appColW),
-				padLeftVisible("RX/s", 10),
-				padLeftVisible("TX/s", 10),
-				padLeftVisible("TOTAL/s", 10),
+				padLeftVisible("RX/s", 11),
+				padLeftVisible("TX/s", 11),
+				padLeftVisible("TOTAL/s", 11),
 				padRightVisible("ACTIVITY", activityWidth),
 			)
 		}
@@ -552,9 +552,9 @@ func (s *liveSession) buildTUIFrame(tick ipc.LiveTick, rows []liveRow, totalRX, 
 			bar := renderActivityBar(ratio, activityWidth)
 
 			appStr := padRightVisible(truncateVisible(r.app, appColW), appColW)
-			rxStr := padLeftVisible(formatRate(r.rxRate, s.rawBytes), 10)
-			txStr := padLeftVisible(formatRate(r.txRate, s.rawBytes), 10)
-			totStr := padLeftVisible(formatRate(r.totalRate, s.rawBytes), 10)
+			rxStr := padLeftVisible(formatRate(r.rxRate, s.rawBytes), 11)
+			txStr := padLeftVisible(formatRate(r.txRate, s.rawBytes), 11)
+			totStr := padLeftVisible(formatRate(r.totalRate, s.rawBytes), 11)
 
 			var rowContent string
 			if r.totalRate == 0 {
@@ -697,7 +697,7 @@ func stripANSI(s string) string {
 	for i := 0; i < len(s); i++ {
 		if s[i] == '\033' && i+1 < len(s) && s[i+1] == '[' {
 			j := i + 2
-			for j < len(s) && s[j] != 'm' {
+			for j < len(s) && (s[j] < '@' || s[j] > '~') {
 				j++
 			}
 			if j < len(s) {
