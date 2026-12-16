@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/husam/netlog/internal/ipc"
 	"github.com/husam/netlog/internal/report"
 	"github.com/husam/netlog/internal/storage"
 )
@@ -129,5 +130,113 @@ func TestCLI_FlagValidationErrors(t *testing.T) {
 	rootCmd2.SetArgs([]string{"report", "--days", "7", "--month", "2026-12"})
 	if err := rootCmd2.Execute(); err == nil {
 		t.Fatal("expected error for conflicting --days and --month, got nil")
+	}
+}
+
+func TestLiveSession_RenderTickAndCumulativeSession(t *testing.T) {
+	sess := newLiveSession("wlan0", 0, true, false, false)
+
+	var out bytes.Buffer
+	err := sess.RenderTick(&out, ipc.LiveTick{
+		Timestamp: time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC),
+		Samples: []ipc.LiveSample{
+			{App: "firefox", Iface: "wlan0", RXBytes: 2048, TXBytes: 1024},
+			{App: "curl", Iface: "eth0", RXBytes: 4096, TXBytes: 0},
+		},
+	})
+	if err != nil {
+		t.Fatalf("RenderTick 1: %v", err)
+	}
+	if strings.Contains(out.String(), "\033[H\033[2J") {
+		t.Fatalf("expected --stream mode not to emit clear screen ANSI sequence")
+	}
+	if strings.Contains(out.String(), "curl") {
+		t.Fatalf("expected eth0 sample to be filtered out when iface=wlan0, got %q", out.String())
+	}
+	if !strings.Contains(out.String(), "SESSION") || !strings.Contains(out.String(), "3.00 KB") {
+		t.Fatalf("expected cumulative session 3.00 KB, got %q", out.String())
+	}
+
+	out.Reset()
+	err = sess.RenderTick(&out, ipc.LiveTick{
+		Timestamp: time.Date(2026, 12, 16, 12, 0, 1, 0, time.UTC),
+		Samples: []ipc.LiveSample{
+			{App: "firefox", Iface: "wlan0", RXBytes: 1024, TXBytes: 0},
+		},
+	})
+	if err != nil {
+		t.Fatalf("RenderTick 2: %v", err)
+	}
+	if !strings.Contains(out.String(), "4.00 KB") {
+		t.Fatalf("expected cumulative session 4.00 KB on second tick, got %q", out.String())
+	}
+}
+
+func TestCLI_TopAliasRegistered(t *testing.T) {
+	var buf bytes.Buffer
+	rootCmd := NewRootCmd(time.Now, &buf)
+	cmd, _, err := rootCmd.Find([]string{"top"})
+	if err != nil {
+		t.Fatalf("Find(top): %v", err)
+	}
+	if cmd == nil || cmd.Name() != "live" {
+		t.Fatalf("expected 'top' alias to resolve to 'live', got %v", cmd)
+	}
+}
+
+func TestCLI_DoctorJSON(t *testing.T) {
+	dbPath := seedTestDB(t)
+	missingSock := filepath.Join(t.TempDir(), "missing.sock")
+
+	var buf bytes.Buffer
+	rootCmd := NewRootCmd(time.Now, &buf)
+	rootCmd.SetArgs([]string{"doctor", "--db", dbPath, "--socket", missingSock, "--json"})
+
+	if err := rootCmd.Execute(); err != nil {
+		t.Fatalf("doctor --json failed: %v", err)
+	}
+
+	var rep doctorReport
+	if err := json.Unmarshal(buf.Bytes(), &rep); err != nil {
+		t.Fatalf("unmarshal doctorReport: %v", err)
+	}
+	var foundDB, foundSock bool
+	for _, c := range rep.Checks {
+		if c.Name == "database" {
+			foundDB = true
+			if c.Status != "PASS" {
+				t.Fatalf("expected database check PASS, got %+v", c)
+			}
+		}
+		if c.Name == "daemon_socket" {
+			foundSock = true
+			if c.Status != "WARN" {
+				t.Fatalf("expected missing socket check WARN, got %+v", c)
+			}
+		}
+	}
+	if !foundDB || !foundSock {
+		t.Fatalf("expected database and daemon_socket checks in %+v", rep.Checks)
+	}
+}
+
+func TestCLI_Completion(t *testing.T) {
+	for _, shell := range []string{"bash", "zsh", "fish"} {
+		var buf bytes.Buffer
+		rootCmd := NewRootCmd(time.Now, &buf)
+		rootCmd.SetArgs([]string{"completion", shell})
+		if err := rootCmd.Execute(); err != nil {
+			t.Fatalf("completion %s failed: %v", shell, err)
+		}
+		if buf.Len() == 0 {
+			t.Fatalf("completion %s produced empty output", shell)
+		}
+	}
+
+	var buf bytes.Buffer
+	rootCmd := NewRootCmd(time.Now, &buf)
+	rootCmd.SetArgs([]string{"completion", "powershell"})
+	if err := rootCmd.Execute(); err == nil {
+		t.Fatal("expected error for unsupported shell powershell")
 	}
 }

@@ -67,6 +67,8 @@ func NewRootCmd(now func() time.Time, out io.Writer) *cobra.Command {
 	rootCmd.AddCommand(newAppCmd(now, out, opts))
 	rootCmd.AddCommand(newStatusCmd(out, opts))
 	rootCmd.AddCommand(newLiveCmd(out, opts))
+	rootCmd.AddCommand(newDoctorCmd(out, opts))
+	rootCmd.AddCommand(newCompletionCmd(out))
 	rootCmd.AddCommand(newVersionCmd(out))
 
 	return rootCmd

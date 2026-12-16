@@ -96,20 +96,30 @@ Log out and back in (or run `newgrp netlog`) to query without `sudo`.
 ## CLI Usage
 
 ```bash
-# Today's usage
+# Today's usage (all interfaces or filtered by interface)
 netlog today
 netlog today --limit 10
+netlog today --iface wlan0
 
 # Historical reports (default: last 7 days)
 netlog report --days 30
 netlog report --month 2026-12
-netlog report --from 2026-12-01 --to 2026-12-08
+netlog report --from 2026-12-01 --to 2026-12-08 --iface eth0
 
 # Per-application timeline
 netlog app firefox-esr --by day
-netlog app curl --days 30 --by hour
+netlog app curl --days 30 --by hour --iface wlan0
 
-# Export & formatting flags (available on all report commands)
+# Live throughput monitor (netlog top / netlog live) & daemon diagnostics
+netlog top
+netlog live --iface wlan0 --stream
+netlog status
+netlog doctor
+
+# Shell completion (bash, zsh, fish)
+netlog completion bash > /etc/bash_completion.d/netlog
+
+# Export & formatting flags (available on report/status/doctor/live commands)
 netlog today --json
 netlog report --days 30 --csv > usage.csv
 netlog today --bytes
@@ -143,12 +153,13 @@ excluded_apps = []
 netlog/
 ├── bpf/              # eBPF C program (netlog.bpf.c), vmlinux.h, bpf2go & integration tests
 ├── cmd/
-│   ├── netlog/       # CLI entrypoint and subcommands (today, report, app, version)
-│   └── netlogd/      # Daemon entrypoint, flush/retention loop, graceful shutdown
+│   ├── netlog/       # CLI entrypoint and subcommands (today, report, app, live/top, status, doctor, completion)
+│   └── netlogd/      # Daemon entrypoint, flush/retention loop, UDS IPC, graceful shutdown
 ├── internal/
-│   ├── collector/    # eBPF loader, PERCPU_HASH drain, /proc/<tgid>/exe resolver
+│   ├── collector/    # eBPF loader, batch drain, /proc/<tgid>/exe & interface resolvers
 │   ├── config/       # TOML config loader & validator
 │   ├── filter/       # IPv4/IPv6 loopback & LAN prefix matching
+│   ├── ipc/          # HTTP-over-UDS server & client (/status, /live)
 │   ├── report/       # Period calculations, SQLite queries, Table/JSON/CSV formatters
 │   └── storage/      # CGO-free SQLite WAL store, migrations, daily rollups, retention
 ├── packaging/        # systemd unit, sysusers, tmpfiles, example config
