@@ -35,6 +35,7 @@ type pendingKey struct {
 	hourTS int64
 	app    string
 	iface  string
+	isLAN  bool
 }
 
 // Daemon coordinates periodic flushing of eBPF traffic stats, lazy live streaming, and daily retention pruning.
@@ -183,11 +184,12 @@ func (d *Daemon) sampleLive() error {
 		if r.RXBytes == 0 && r.TXBytes == 0 {
 			continue
 		}
-		k := pendingKey{hourTS: r.HourTS, app: r.AppName, iface: r.Iface}
+		k := pendingKey{hourTS: r.HourTS, app: r.AppName, iface: r.Iface, isLAN: r.IsLAN}
 		acc := d.pending[k]
 		acc.HourTS = r.HourTS
 		acc.AppName = r.AppName
 		acc.Iface = r.Iface
+		acc.IsLAN = r.IsLAN
 		acc.RXBytes += r.RXBytes
 		acc.TXBytes += r.TXBytes
 		d.pending[k] = acc
@@ -195,6 +197,7 @@ func (d *Daemon) sampleLive() error {
 		samples = append(samples, ipc.LiveSample{
 			App:     r.AppName,
 			Iface:   r.Iface,
+			IsLAN:   r.IsLAN,
 			RXBytes: r.RXBytes,
 			TXBytes: r.TXBytes,
 		})
@@ -223,11 +226,12 @@ func (d *Daemon) flushOnce(ctx context.Context) error {
 		if r.RXBytes == 0 && r.TXBytes == 0 {
 			continue
 		}
-		k := pendingKey{hourTS: r.HourTS, app: r.AppName, iface: r.Iface}
+		k := pendingKey{hourTS: r.HourTS, app: r.AppName, iface: r.Iface, isLAN: r.IsLAN}
 		acc := d.pending[k]
 		acc.HourTS = r.HourTS
 		acc.AppName = r.AppName
 		acc.Iface = r.Iface
+		acc.IsLAN = r.IsLAN
 		acc.RXBytes += r.RXBytes
 		acc.TXBytes += r.TXBytes
 		d.pending[k] = acc

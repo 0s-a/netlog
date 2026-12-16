@@ -12,6 +12,7 @@ import (
 func newTodayCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobra.Command {
 	var limit int
 	var iface string
+	var scope string
 
 	cmd := &cobra.Command{
 		Use:   "today",
@@ -29,7 +30,7 @@ func newTodayCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobr
 			defer store.Close()
 
 			period := report.TodayPeriod(nowFn())
-			summary, err := report.QuerySummaryFiltered(cmd.Context(), store.DB(), period, limit, iface)
+			summary, err := report.QuerySummaryScoped(cmd.Context(), store.DB(), period, limit, iface, scope)
 			if err != nil {
 				return err
 			}
@@ -40,6 +41,7 @@ func newTodayCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobr
 
 	cmd.Flags().IntVar(&limit, "limit", 0, "limit number of top apps shown")
 	cmd.Flags().StringVar(&iface, "iface", "", "filter by network interface name (e.g. wlan0, eth0)")
+	cmd.Flags().StringVar(&scope, "scope", "wan", "traffic scope: wan, lan, or all")
 	return cmd
 }
 
@@ -50,6 +52,7 @@ func newReportCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cob
 	var to string
 	var limit int
 	var iface string
+	var scope string
 
 	cmd := &cobra.Command{
 		Use:   "report",
@@ -105,7 +108,7 @@ func newReportCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cob
 			}
 			defer store.Close()
 
-			summary, err := report.QuerySummaryFiltered(cmd.Context(), store.DB(), period, limit, iface)
+			summary, err := report.QuerySummaryScoped(cmd.Context(), store.DB(), period, limit, iface, scope)
 			if err != nil {
 				return err
 			}
@@ -120,6 +123,7 @@ func newReportCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cob
 	cmd.Flags().StringVar(&to, "to", "", "end date for custom range (YYYY-MM-DD)")
 	cmd.Flags().IntVar(&limit, "limit", 0, "limit number of top apps shown")
 	cmd.Flags().StringVar(&iface, "iface", "", "filter by network interface name (e.g. wlan0, eth0)")
+	cmd.Flags().StringVar(&scope, "scope", "wan", "traffic scope: wan, lan, or all")
 
 	return cmd
 }

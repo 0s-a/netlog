@@ -186,3 +186,38 @@ func TestConcurrentWALReadDuringWrites(t *testing.T) {
 		t.Fatalf("concurrent WAL error: %v", err)
 	}
 }
+
+func TestUpsertBatch_SeparatesLANAndWAN(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "netlog.db")
+	store, err := OpenWrite(dbPath)
+	if err != nil {
+		t.Fatalf("OpenWrite: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	ver, err := store.SchemaVersion(ctx)
+	if err != nil {
+		t.Fatalf("SchemaVersion: %v", err)
+	}
+	if ver != 4 {
+		t.Fatalf("expected schema version 4, got %d", ver)
+	}
+
+	hour := HourBucket(time.Now().UTC())
+	err = store.UpsertBatch(ctx, []TrafficRecord{
+		{HourTS: hour, AppName: "rsync", Iface: "eth0", IsLAN: false, RXBytes: 100, TXBytes: 50},
+		{HourTS: hour, AppName: "rsync", Iface: "eth0", IsLAN: true, RXBytes: 5000, TXBytes: 2500},
+	})
+	if err != nil {
+		t.Fatalf("UpsertBatch: %v", err)
+	}
+
+	var count int
+	if err := store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM traffic_hourly WHERE app_name = 'rsync'`).Scan(&count); err != nil {
+		t.Fatalf("count rows: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("expected 2 separate rows (WAN and LAN), got %d", count)
+	}
+}

@@ -85,6 +85,49 @@ ALTER TABLE traffic_daily_v3 RENAME TO traffic_daily;
 CREATE INDEX IF NOT EXISTS idx_traffic_daily_iface_day ON traffic_daily (iface, day_ts);
 `,
 	},
+	{
+		version: 4,
+		sql: `
+CREATE TABLE traffic_hourly_v4 (
+	hour_ts   INTEGER NOT NULL,
+	app_name  TEXT    NOT NULL,
+	iface     TEXT    NOT NULL DEFAULT '',
+	is_lan    INTEGER NOT NULL DEFAULT 0 CHECK (is_lan IN (0, 1)),
+	rx_bytes  INTEGER NOT NULL DEFAULT 0 CHECK (rx_bytes >= 0),
+	tx_bytes  INTEGER NOT NULL DEFAULT 0 CHECK (tx_bytes >= 0),
+	PRIMARY KEY (hour_ts, app_name, iface, is_lan)
+) WITHOUT ROWID;
+
+INSERT INTO traffic_hourly_v4 (hour_ts, app_name, iface, is_lan, rx_bytes, tx_bytes)
+SELECT hour_ts, app_name, iface, 0, rx_bytes, tx_bytes
+FROM traffic_hourly;
+
+DROP TABLE traffic_hourly;
+ALTER TABLE traffic_hourly_v4 RENAME TO traffic_hourly;
+
+CREATE INDEX IF NOT EXISTS idx_traffic_app_hour ON traffic_hourly (app_name, hour_ts);
+CREATE INDEX IF NOT EXISTS idx_traffic_iface_hour ON traffic_hourly (iface, hour_ts);
+
+CREATE TABLE traffic_daily_v4 (
+	day_ts    INTEGER NOT NULL,
+	app_name  TEXT    NOT NULL,
+	iface     TEXT    NOT NULL DEFAULT '',
+	is_lan    INTEGER NOT NULL DEFAULT 0 CHECK (is_lan IN (0, 1)),
+	rx_bytes  INTEGER NOT NULL DEFAULT 0 CHECK (rx_bytes >= 0),
+	tx_bytes  INTEGER NOT NULL DEFAULT 0 CHECK (tx_bytes >= 0),
+	PRIMARY KEY (day_ts, app_name, iface, is_lan)
+) WITHOUT ROWID;
+
+INSERT INTO traffic_daily_v4 (day_ts, app_name, iface, is_lan, rx_bytes, tx_bytes)
+SELECT day_ts, app_name, iface, 0, rx_bytes, tx_bytes
+FROM traffic_daily;
+
+DROP TABLE traffic_daily;
+ALTER TABLE traffic_daily_v4 RENAME TO traffic_daily;
+
+CREATE INDEX IF NOT EXISTS idx_traffic_daily_iface_day ON traffic_daily (iface, day_ts);
+`,
+	},
 }
 
 func applyMigrations(ctx context.Context, db *sql.DB) error {

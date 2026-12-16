@@ -28,6 +28,7 @@ type DiagStats struct {
 type RawEntry struct {
 	Tgid    uint32
 	Ifindex uint32
+	IsLAN   bool
 	Comm    string
 	RXBytes uint64
 	TXBytes uint64
@@ -108,6 +109,7 @@ func New(cfg config.Config) (*Collector, error) {
 		bpf.NetlogVarIgnoreLoopback: boolToU8(cfg.Network.IgnoreLoopback),
 		bpf.NetlogVarIgnoreLanIpv4:  boolToU8(cfg.Network.IgnoreLANIPv4),
 		bpf.NetlogVarIgnoreLanIpv6:  boolToU8(cfg.Network.IgnoreLANIPv6),
+		bpf.NetlogVarTrackLan:       boolToU8(cfg.Network.TrackLAN),
 	}
 	for name, val := range vars {
 		if err := spec.Variables[name].Set(val); err != nil {
@@ -192,6 +194,7 @@ func (c *Collector) Flush(now time.Time) ([]storage.TrafficRecord, error) {
 			entries = append(entries, RawEntry{
 				Tgid:    key.Tgid,
 				Ifindex: key.Ifindex,
+				IsLAN:   key.IsLan != 0,
 				Comm:    cString(key.Comm[:]),
 				RXBytes: rx,
 				TXBytes: tx,
@@ -261,6 +264,7 @@ func AggregateEntriesWithIface(
 	type aggKey struct {
 		app   string
 		iface string
+		isLAN bool
 	}
 
 	hourTS := storage.HourBucket(now)
@@ -277,11 +281,12 @@ func AggregateEntriesWithIface(
 		if ifaceRes != nil {
 			iface = ifaceRes.Resolve(e.Ifindex)
 		}
-		k := aggKey{app: app, iface: iface}
+		k := aggKey{app: app, iface: iface, isLAN: e.IsLAN}
 		rec := totals[k]
 		rec.HourTS = hourTS
 		rec.AppName = app
 		rec.Iface = iface
+		rec.IsLAN = e.IsLAN
 		rec.RXBytes += e.RXBytes
 		rec.TXBytes += e.TXBytes
 		totals[k] = rec

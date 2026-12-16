@@ -27,10 +27,11 @@ type StatusResponse struct {
 	LiveClients  int        `json:"live_clients"`
 }
 
-// LiveSample represents 1-second traffic deltas for one (app, iface) pair.
+// LiveSample represents 1-second traffic deltas for one (app, iface, is_lan) tuple.
 type LiveSample struct {
 	App     string `json:"app"`
 	Iface   string `json:"iface"`
+	IsLAN   bool   `json:"is_lan,omitempty"`
 	RXBytes uint64 `json:"rx_bytes"`
 	TXBytes uint64 `json:"tx_bytes"`
 }

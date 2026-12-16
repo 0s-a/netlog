@@ -32,6 +32,7 @@ func TestLoadNetlogSpec(t *testing.T) {
 		NetlogVarIgnoreLoopback,
 		NetlogVarIgnoreLanIpv4,
 		NetlogVarIgnoreLanIpv6,
+		NetlogVarTrackLan,
 		NetlogVarTargetIfindex,
 	}
 	for _, name := range requiredVars {

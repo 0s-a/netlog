@@ -32,6 +32,7 @@ type NetworkConfig struct {
 	IgnoreLoopback bool   `toml:"ignore_loopback"`
 	IgnoreLANIPv4  bool   `toml:"ignore_lan_ipv4"`
 	IgnoreLANIPv6  bool   `toml:"ignore_lan_ipv6"`
+	TrackLAN       bool   `toml:"track_lan"`
 }
 
 // FilteringConfig configures application-level exclusions.
@@ -52,6 +53,7 @@ func Default() Config {
 			IgnoreLoopback: true,
 			IgnoreLANIPv4:  true,
 			IgnoreLANIPv6:  true,
+			TrackLAN:       false,
 		},
 		Filtering: FilteringConfig{
 			ExcludedApps: nil,

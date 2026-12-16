@@ -17,6 +17,7 @@ import (
 func newLiveCmd(out io.Writer, opts *rootOptions) *cobra.Command {
 	var sockPath string
 	var iface string
+	var scope string
 	var limit int
 	var stream bool
 
@@ -25,10 +26,13 @@ func newLiveCmd(out io.Writer, opts *rootOptions) *cobra.Command {
 		Aliases: []string{"top"},
 		Short:   "Show live per-application network throughput from netlogd",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if scope != "wan" && scope != "lan" && scope != "all" {
+				return fmt.Errorf("invalid --scope %q: must be 'wan', 'lan', or 'all'", scope)
+			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
 			defer stop()
 
-			state := newLiveSession(iface, limit, stream, opts.RawBytes, opts.JSONOut)
+			state := newLiveSession(iface, scope, limit, stream, opts.RawBytes, opts.JSONOut)
 			return ipc.StreamLive(ctx, sockPath, func(tick ipc.LiveTick) error {
 				return state.RenderTick(out, tick)
 			})
@@ -37,6 +41,7 @@ func newLiveCmd(out io.Writer, opts *rootOptions) *cobra.Command {
 
 	cmd.Flags().StringVar(&sockPath, "socket", ipc.DefaultSocketPath, "path to netlogd Unix domain socket")
 	cmd.Flags().StringVar(&iface, "iface", "", "filter by network interface name (e.g. wlan0, eth0)")
+	cmd.Flags().StringVar(&scope, "scope", "wan", "traffic scope: wan, lan, or all")
 	cmd.Flags().IntVar(&limit, "limit", 0, "limit number of top apps shown")
 	cmd.Flags().BoolVar(&stream, "stream", false, "append output lines instead of refreshing the terminal screen")
 	return cmd
@@ -52,6 +57,7 @@ type liveRow struct {
 
 type liveSession struct {
 	iface        string
+	scope        string
 	limit        int
 	stream       bool
 	rawBytes     bool
@@ -61,14 +67,28 @@ type liveSession struct {
 	sessionTX    uint64
 }
 
-func newLiveSession(iface string, limit int, stream, rawBytes, jsonOut bool) *liveSession {
+func newLiveSession(iface, scope string, limit int, stream, rawBytes, jsonOut bool) *liveSession {
 	return &liveSession{
 		iface:        iface,
+		scope:        scope,
 		limit:        limit,
 		stream:       stream,
 		rawBytes:     rawBytes,
 		jsonOut:      jsonOut,
 		sessionByApp: make(map[string]uint64),
+	}
+}
+
+func matchScope(scope string, isLAN bool) bool {
+	switch scope {
+	case "", "wan":
+		return !isLAN
+	case "lan":
+		return isLAN
+	case "all":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -85,6 +105,9 @@ func (s *liveSession) RenderTick(out io.Writer, tick ipc.LiveTick) error {
 	var totalRX, totalTX uint64
 	for _, sample := range tick.Samples {
 		if s.iface != "" && sample.Iface != s.iface {
+			continue
+		}
+		if !matchScope(s.scope, sample.IsLAN) {
 			continue
 		}
 		a := byApp[sample.App]

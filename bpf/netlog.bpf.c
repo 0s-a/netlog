@@ -16,10 +16,17 @@ volatile const __u32 target_ifindex = 0; // 0 means all interfaces
 volatile const __u8  ignore_loopback = 1;
 volatile const __u8  ignore_lan_ipv4 = 1;
 volatile const __u8  ignore_lan_ipv6 = 1;
+volatile const __u8  track_lan = 0;
+
+#define SOCK_WAN    0
+#define SOCK_LAN    1
+#define SOCK_IGNORE 2
 
 struct traffic_key_t {
 	__u32 tgid;
 	__u32 ifindex;
+	__u8  is_lan;
+	__u8  pad[3];
 	__u8  comm[16];
 };
 
@@ -46,63 +53,61 @@ struct {
 	__type(value, struct diag_stats_t);
 } diag_stats SEC(".maps");
 
-static __always_inline bool is_ignored_ipv4(__be32 addr_be) {
+static __always_inline __u8 classify_ipv4(__be32 addr_be) {
 	__u32 ip = bpf_ntohl(addr_be);
 	if (ip == 0) {
-		return false;
+		return SOCK_WAN;
 	}
 	if (ignore_loopback && (ip >> 24) == 127) {
-		return true;
+		return SOCK_IGNORE;
 	}
-	if (ignore_lan_ipv4) {
-		if ((ip >> 24) == 10) {
-			return true;
+	bool is_lan = (ip >> 24) == 10 ||
+		(ip & 0xFFF00000) == 0xAC100000 || // 172.16.0.0/12
+		(ip >> 16) == 0xC0A8 ||            // 192.168.0.0/16
+		(ip >> 16) == 0xA9FE;              // 169.254.0.0/16
+	if (is_lan) {
+		if (track_lan) {
+			return SOCK_LAN;
 		}
-		if ((ip & 0xFFF00000) == 0xAC100000) { // 172.16.0.0/12
-			return true;
-		}
-		if ((ip >> 16) == 0xC0A8) { // 192.168.0.0/16
-			return true;
-		}
-		if ((ip >> 16) == 0xA9FE) { // 169.254.0.0/16
-			return true;
+		if (ignore_lan_ipv4) {
+			return SOCK_IGNORE;
 		}
 	}
-	return false;
+	return SOCK_WAN;
 }
 
-static __always_inline bool is_ignored_ipv6(const struct in6_addr *addr6) {
+static __always_inline __u8 classify_ipv6(const struct in6_addr *addr6) {
 	__be32 w[4] = {};
 	if (bpf_probe_read_kernel(&w, sizeof(w), addr6) < 0) {
-		return false;
+		return SOCK_WAN;
 	}
 
 	// IPv4-mapped IPv6 ::ffff:0:0/96
 	if (w[0] == 0 && w[1] == 0 && w[2] == bpf_htonl(0x0000ffff)) {
-		return is_ignored_ipv4(w[3]);
+		return classify_ipv4(w[3]);
 	}
 
 	// ::1 loopback
 	if (ignore_loopback && w[0] == 0 && w[1] == 0 && w[2] == 0 && w[3] == bpf_htonl(1)) {
-		return true;
+		return SOCK_IGNORE;
 	}
 
-	if (ignore_lan_ipv6) {
-		__u8 b0 = ((__u8 *)w)[0];
-		__u8 b1 = ((__u8 *)w)[1];
-		// fc00::/7 (ULA)
-		if ((b0 & 0xFE) == 0xFC) {
-			return true;
+	__u8 b0 = ((__u8 *)w)[0];
+	__u8 b1 = ((__u8 *)w)[1];
+	bool is_lan = ((b0 & 0xFE) == 0xFC) ||                 // fc00::/7 (ULA)
+		(b0 == 0xFE && (b1 & 0xC0) == 0x80);               // fe80::/10 (Link-Local)
+	if (is_lan) {
+		if (track_lan) {
+			return SOCK_LAN;
 		}
-		// fe80::/10 (Link-Local)
-		if (b0 == 0xFE && (b1 & 0xC0) == 0x80) {
-			return true;
+		if (ignore_lan_ipv6) {
+			return SOCK_IGNORE;
 		}
 	}
-	return false;
+	return SOCK_WAN;
 }
 
-static __always_inline bool should_ignore_sock(struct sock *sk, struct msghdr *msg) {
+static __always_inline __u8 classify_sock(struct sock *sk, struct msghdr *msg) {
 	__u16 family = BPF_CORE_READ(sk, __sk_common.skc_family);
 
 	if (family == AF_INET) {
@@ -117,7 +122,7 @@ static __always_inline bool should_ignore_sock(struct sock *sk, struct msghdr *m
 				}
 			}
 		}
-		return is_ignored_ipv4(daddr);
+		return classify_ipv4(daddr);
 	}
 
 	if (family == AF_INET6) {
@@ -130,14 +135,14 @@ static __always_inline bool should_ignore_sock(struct sock *sk, struct msghdr *m
 			if (name != NULL && namelen >= (int)sizeof(struct sockaddr_in6)) {
 				struct sockaddr_in6 sin6 = {};
 				if (bpf_probe_read_kernel(&sin6, sizeof(sin6), name) == 0 && sin6.sin6_family == AF_INET6) {
-					return is_ignored_ipv6(&sin6.sin6_addr);
+					return classify_ipv6(&sin6.sin6_addr);
 				}
 			}
 		}
-		return is_ignored_ipv6(&daddr6);
+		return classify_ipv6(&daddr6);
 	}
 
-	return true;
+	return SOCK_IGNORE;
 }
 
 static __always_inline __u32 resolve_ifindex(struct sock *sk, struct sk_buff *skb) {
@@ -177,7 +182,8 @@ static __always_inline void record_traffic(struct sock *sk, struct sk_buff *skb,
 	if (bytes == 0 || sk == NULL) {
 		return;
 	}
-	if (should_ignore_sock(sk, msg)) {
+	__u8 sock_class = classify_sock(sk, msg);
+	if (sock_class == SOCK_IGNORE) {
 		return;
 	}
 
@@ -189,6 +195,7 @@ static __always_inline void record_traffic(struct sock *sk, struct sk_buff *skb,
 	struct traffic_key_t key = {};
 	key.tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
 	key.ifindex = ifidx;
+	key.is_lan = (sock_class == SOCK_LAN) ? 1 : 0;
 
 	struct task_struct *task = (struct task_struct *)bpf_get_current_task_btf();
 	struct task_struct *leader = BPF_CORE_READ(task, group_leader);

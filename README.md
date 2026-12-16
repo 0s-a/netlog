@@ -100,6 +100,7 @@ Log out and back in (or run `newgrp netlog`) to query without `sudo`.
 netlog today
 netlog today --limit 10
 netlog today --iface wlan0
+netlog today --scope all        # wan (default), lan, or all (when track_lan = true)
 
 # Historical reports (default: last 7 days)
 netlog report --days 30
@@ -140,6 +141,7 @@ interface = "all"          # "all" or interface name e.g. "enp2s0"
 ignore_loopback = true
 ignore_lan_ipv4 = true
 ignore_lan_ipv6 = true
+track_lan = false          # set true to record LAN traffic separately (--scope lan|all)
 
 [filtering]
 excluded_apps = []

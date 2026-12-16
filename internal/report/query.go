@@ -102,11 +102,33 @@ func DateRangePeriod(fromStr, toStr string, loc *time.Location) (Period, error) 
 	return Period{From: from, To: to}, nil
 }
 
+func resolveScopeFilter(scope string) (string, []any, error) {
+	switch scope {
+	case "", "wan":
+		return " AND is_lan = ?", []any{0}, nil
+	case "lan":
+		return " AND is_lan = ?", []any{1}, nil
+	case "all":
+		return "", nil, nil
+	default:
+		return "", nil, fmt.Errorf("invalid scope %q: must be 'wan', 'lan', or 'all'", scope)
+	}
+}
+
 func QuerySummary(ctx context.Context, db *sql.DB, p Period, limit int) (SummaryReport, error) {
-	return QuerySummaryFiltered(ctx, db, p, limit, "")
+	return QuerySummaryScoped(ctx, db, p, limit, "", "wan")
 }
 
 func QuerySummaryFiltered(ctx context.Context, db *sql.DB, p Period, limit int, iface string) (SummaryReport, error) {
+	return QuerySummaryScoped(ctx, db, p, limit, iface, "wan")
+}
+
+func QuerySummaryScoped(ctx context.Context, db *sql.DB, p Period, limit int, iface, scope string) (SummaryReport, error) {
+	scopeClause, scopeArgs, err := resolveScopeFilter(scope)
+	if err != nil {
+		return SummaryReport{}, err
+	}
+
 	startTS := p.From.UTC().Truncate(time.Hour).Unix()
 	endTS := p.To.UTC().Truncate(time.Hour).Unix()
 
@@ -121,57 +143,42 @@ func QuerySummaryFiltered(ctx context.Context, db *sql.DB, p Period, limit int, 
 		lastFullDay = endDay
 	}
 
+	extraClause := scopeClause
+	var extraArgs []any
+	extraArgs = append(extraArgs, scopeArgs...)
+	if iface != "" {
+		extraClause += " AND iface = ?"
+		extraArgs = append(extraArgs, iface)
+	}
+
 	var rows *sql.Rows
-	var err error
 	if firstFullDay <= lastFullDay {
 		// Use pre-aggregated daily rollups for full UTC days and hourly rows only at boundaries.
-		if iface != "" {
-			query := `
-				SELECT app_name, COALESCE(SUM(rx), 0), COALESCE(SUM(tx), 0)
-				FROM (
-					SELECT app_name, rx_bytes AS rx, tx_bytes AS tx
-					FROM traffic_daily
-					WHERE day_ts >= ? AND day_ts <= ? AND iface = ?
-					UNION ALL
-					SELECT app_name, rx_bytes AS rx, tx_bytes AS tx
-					FROM traffic_hourly
-					WHERE ((hour_ts >= ? AND hour_ts < ?) OR (hour_ts >= ? AND hour_ts <= ?)) AND iface = ?
-				)
-				GROUP BY app_name
-				ORDER BY (SUM(rx) + SUM(tx)) DESC, app_name ASC`
-			rows, err = db.QueryContext(ctx, query,
-				firstFullDay, lastFullDay, iface,
-				startTS, firstFullDay,
-				lastFullDay+daySec, endTS, iface,
+		query := fmt.Sprintf(`
+			SELECT app_name, COALESCE(SUM(rx), 0), COALESCE(SUM(tx), 0)
+			FROM (
+				SELECT app_name, rx_bytes AS rx, tx_bytes AS tx
+				FROM traffic_daily
+				WHERE day_ts >= ? AND day_ts <= ?%s
+				UNION ALL
+				SELECT app_name, rx_bytes AS rx, tx_bytes AS tx
+				FROM traffic_hourly
+				WHERE ((hour_ts >= ? AND hour_ts < ?) OR (hour_ts >= ? AND hour_ts <= ?))%s
 			)
-		} else {
-			query := `
-				SELECT app_name, COALESCE(SUM(rx), 0), COALESCE(SUM(tx), 0)
-				FROM (
-					SELECT app_name, rx_bytes AS rx, tx_bytes AS tx
-					FROM traffic_daily
-					WHERE day_ts >= ? AND day_ts <= ?
-					UNION ALL
-					SELECT app_name, rx_bytes AS rx, tx_bytes AS tx
-					FROM traffic_hourly
-					WHERE (hour_ts >= ? AND hour_ts < ?) OR (hour_ts >= ? AND hour_ts <= ?)
-				)
-				GROUP BY app_name
-				ORDER BY (SUM(rx) + SUM(tx)) DESC, app_name ASC`
-			rows, err = db.QueryContext(ctx, query,
-				firstFullDay, lastFullDay,
-				startTS, firstFullDay,
-				lastFullDay+daySec, endTS,
-			)
-		}
+			GROUP BY app_name
+			ORDER BY (SUM(rx) + SUM(tx)) DESC, app_name ASC`, extraClause, extraClause)
+		args := make([]any, 0, 6+2*len(extraArgs))
+		args = append(args, firstFullDay, lastFullDay)
+		args = append(args, extraArgs...)
+		args = append(args, startTS, firstFullDay, lastFullDay+daySec, endTS)
+		args = append(args, extraArgs...)
+		rows, err = db.QueryContext(ctx, query, args...)
 	} else {
-		if iface != "" {
-			query := `SELECT app_name, COALESCE(SUM(rx_bytes),0), COALESCE(SUM(tx_bytes),0) FROM traffic_hourly WHERE hour_ts >= ? AND hour_ts <= ? AND iface = ? GROUP BY app_name ORDER BY (SUM(rx_bytes) + SUM(tx_bytes)) DESC, app_name ASC`
-			rows, err = db.QueryContext(ctx, query, startTS, endTS, iface)
-		} else {
-			query := `SELECT app_name, COALESCE(SUM(rx_bytes),0), COALESCE(SUM(tx_bytes),0) FROM traffic_hourly WHERE hour_ts >= ? AND hour_ts <= ? GROUP BY app_name ORDER BY (SUM(rx_bytes) + SUM(tx_bytes)) DESC, app_name ASC`
-			rows, err = db.QueryContext(ctx, query, startTS, endTS)
-		}
+		query := fmt.Sprintf(`SELECT app_name, COALESCE(SUM(rx_bytes),0), COALESCE(SUM(tx_bytes),0) FROM traffic_hourly WHERE hour_ts >= ? AND hour_ts <= ?%s GROUP BY app_name ORDER BY (SUM(rx_bytes) + SUM(tx_bytes)) DESC, app_name ASC`, extraClause)
+		args := make([]any, 0, 2+len(extraArgs))
+		args = append(args, startTS, endTS)
+		args = append(args, extraArgs...)
+		rows, err = db.QueryContext(ctx, query, args...)
 	}
 	if err != nil {
 		return SummaryReport{}, err
@@ -223,26 +230,35 @@ func QuerySummaryFiltered(ctx context.Context, db *sql.DB, p Period, limit int, 
 }
 
 func QueryApp(ctx context.Context, db *sql.DB, appName string, p Period, groupBy string) (AppReport, error) {
-	return QueryAppFiltered(ctx, db, appName, p, groupBy, "")
+	return QueryAppScoped(ctx, db, appName, p, groupBy, "", "wan")
 }
 
 func QueryAppFiltered(ctx context.Context, db *sql.DB, appName string, p Period, groupBy string, iface string) (AppReport, error) {
+	return QueryAppScoped(ctx, db, appName, p, groupBy, iface, "wan")
+}
+
+func QueryAppScoped(ctx context.Context, db *sql.DB, appName string, p Period, groupBy string, iface, scope string) (AppReport, error) {
 	if groupBy != "hour" && groupBy != "day" {
 		return AppReport{}, fmt.Errorf("invalid groupBy %q: must be 'hour' or 'day'", groupBy)
+	}
+	scopeClause, scopeArgs, err := resolveScopeFilter(scope)
+	if err != nil {
+		return AppReport{}, err
 	}
 
 	startTS := p.From.UTC().Truncate(time.Hour).Unix()
 	endTS := p.To.UTC().Truncate(time.Hour).Unix()
 
-	var rows *sql.Rows
-	var err error
+	extraClause := scopeClause
+	args := []any{appName, startTS, endTS}
+	args = append(args, scopeArgs...)
 	if iface != "" {
-		query := `SELECT hour_ts, SUM(rx_bytes), SUM(tx_bytes) FROM traffic_hourly WHERE app_name = ? AND iface = ? AND hour_ts >= ? AND hour_ts <= ? GROUP BY hour_ts ORDER BY hour_ts ASC`
-		rows, err = db.QueryContext(ctx, query, appName, iface, startTS, endTS)
-	} else {
-		query := `SELECT hour_ts, SUM(rx_bytes), SUM(tx_bytes) FROM traffic_hourly WHERE app_name = ? AND hour_ts >= ? AND hour_ts <= ? GROUP BY hour_ts ORDER BY hour_ts ASC`
-		rows, err = db.QueryContext(ctx, query, appName, startTS, endTS)
+		extraClause += " AND iface = ?"
+		args = append(args, iface)
 	}
+
+	query := fmt.Sprintf(`SELECT hour_ts, SUM(rx_bytes), SUM(tx_bytes) FROM traffic_hourly WHERE app_name = ? AND hour_ts >= ? AND hour_ts <= ?%s GROUP BY hour_ts ORDER BY hour_ts ASC`, extraClause)
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return AppReport{}, err
 	}

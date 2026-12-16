@@ -134,7 +134,7 @@ func TestCLI_FlagValidationErrors(t *testing.T) {
 }
 
 func TestLiveSession_RenderTickAndCumulativeSession(t *testing.T) {
-	sess := newLiveSession("wlan0", 0, true, false, false)
+	sess := newLiveSession("wlan0", "wan", 0, true, false, false)
 
 	var out bytes.Buffer
 	err := sess.RenderTick(&out, ipc.LiveTick{
@@ -238,5 +238,55 @@ func TestCLI_Completion(t *testing.T) {
 	rootCmd.SetArgs([]string{"completion", "powershell"})
 	if err := rootCmd.Execute(); err == nil {
 		t.Fatal("expected error for unsupported shell powershell")
+	}
+}
+
+func TestCLI_ScopeFiltering(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "netlog.db")
+	store, err := storage.OpenWrite(dbPath)
+	if err != nil {
+		t.Fatalf("OpenWrite: %v", err)
+	}
+	hourTS := storage.HourBucket(time.Now())
+	if err := store.UpsertBatch(context.Background(), []storage.TrafficRecord{
+		{HourTS: hourTS, AppName: "firefox", Iface: "wlan0", IsLAN: false, RXBytes: 1000, TXBytes: 200},
+		{HourTS: hourTS, AppName: "rsync", Iface: "eth0", IsLAN: true, RXBytes: 9000, TXBytes: 3000},
+	}); err != nil {
+		t.Fatalf("UpsertBatch: %v", err)
+	}
+	_ = store.Close()
+
+	runToday := func(scope string) report.SummaryReport {
+		var out bytes.Buffer
+		cmd := NewRootCmd(time.Now, &out)
+		cmd.SetArgs([]string{"today", "--db", dbPath, "--scope", scope, "--json"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("today --scope %s failed: %v", scope, err)
+		}
+		var rep report.SummaryReport
+		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		return rep
+	}
+
+	wan := runToday("wan")
+	if len(wan.Apps) != 1 || wan.Apps[0].App != "firefox" {
+		t.Fatalf("expected only firefox in wan scope, got %+v", wan.Apps)
+	}
+	lan := runToday("lan")
+	if len(lan.Apps) != 1 || lan.Apps[0].App != "rsync" {
+		t.Fatalf("expected only rsync in lan scope, got %+v", lan.Apps)
+	}
+	all := runToday("all")
+	if len(all.Apps) != 2 {
+		t.Fatalf("expected 2 apps in all scope, got %+v", all.Apps)
+	}
+
+	var out bytes.Buffer
+	bad := NewRootCmd(time.Now, &out)
+	bad.SetArgs([]string{"today", "--db", dbPath, "--scope", "invalid"})
+	if err := bad.Execute(); err == nil {
+		t.Fatal("expected error for invalid --scope")
 	}
 }
