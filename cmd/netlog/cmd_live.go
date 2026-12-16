@@ -86,10 +86,11 @@ func newLiveCmd(out io.Writer, opts *rootOptions) *cobra.Command {
 			state.interval = interval
 
 			if !effectiveStream && format != "json" && tty && stdinTTY {
-				if restore, err := enableRawMode(int(os.Stdin.Fd())); err == nil {
+				stdinFD := int(os.Stdin.Fd())
+				if restore, err := enableRawMode(stdinFD); err == nil {
 					defer restore()
 					state.interactive = true
-					go readKeysLoop(ctx, os.Stdin, func(b byte) {
+					go readKeysLoopFD(ctx, stdinFD, func(b byte) {
 						if state.HandleKey(b, out) {
 							stop()
 						}
@@ -396,8 +397,8 @@ func enableRawMode(fd int) (func(), error) {
 	raw := *orig
 	raw.Lflag &^= unix.ECHO | unix.ICANON | unix.ISIG | unix.IEXTEN
 	raw.Iflag &^= unix.IXON | unix.ICRNL
-	raw.Cc[unix.VMIN] = 0
-	raw.Cc[unix.VTIME] = 1
+	raw.Cc[unix.VMIN] = 1
+	raw.Cc[unix.VTIME] = 0
 	if err := unix.IoctlSetTermios(fd, unix.TCSETS, &raw); err != nil {
 		return nil, err
 	}
@@ -406,19 +407,38 @@ func enableRawMode(fd int) (func(), error) {
 	}, nil
 }
 
-func readKeysLoop(ctx context.Context, r io.Reader, onKey func(byte)) {
+func readKeysLoopFD(ctx context.Context, fd int, onKey func(byte)) {
 	var buf [1]byte
+	fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
 	for {
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			return
-		default:
 		}
-		n, err := r.Read(buf[:])
-		if n > 0 {
-			onKey(buf[0])
+		n, err := unix.Poll(fds, 100)
+		if err != nil {
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
+			return
 		}
-		if err != nil && !errors.Is(err, syscall.EAGAIN) {
+		if n == 0 {
+			continue
+		}
+		if fds[0].Revents&(unix.POLLERR|unix.POLLNVAL) != 0 {
+			return
+		}
+		if fds[0].Revents&unix.POLLIN != 0 {
+			nr, rerr := unix.Read(fd, buf[:])
+			if nr > 0 {
+				onKey(buf[0])
+				continue
+			}
+			if rerr != nil && (errors.Is(rerr, unix.EINTR) || errors.Is(rerr, unix.EAGAIN)) {
+				continue
+			}
+			return
+		}
+		if fds[0].Revents&unix.POLLHUP != 0 {
 			return
 		}
 	}
