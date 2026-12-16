@@ -105,7 +105,7 @@ func TestFormatSummaryAndApp(t *testing.T) {
 
 func TestWriteWithChart(t *testing.T) {
 	loc := time.UTC
-	p := Period{Start: time.Date(2026, 3, 30, 0, 0, 0, 0, loc), End: time.Date(2026, 3, 31, 0, 0, 0, 0, loc)}
+	p := Period{From: time.Date(2026, 3, 30, 0, 0, 0, 0, loc), To: time.Date(2026, 3, 31, 0, 0, 0, 0, loc)}
 	summary := SummaryReport{
 		Period: p,
 		Unit:   "bytes",
