@@ -423,3 +423,75 @@ func TestCLI_StatusExitCodeAndManPages(t *testing.T) {
 		t.Fatalf("expected roff .SH NAME in netlog.1, got %q", string(data))
 	}
 }
+
+func TestLiveTUI_SparklineAndANSIPadding(t *testing.T) {
+	if got := renderSparkline(nil, 5); got != "▁▁▁▁▁" {
+		t.Fatalf("expected empty sparkline to pad with lowest block, got %q", got)
+	}
+	if got := renderSparkline([]uint64{0, 50, 100}, 4); got != "▁▁▄█" {
+		t.Fatalf("unexpected sparkline: %q", got)
+	}
+
+	colored := "\033[36m▼ 1.00 MB/s\033[0m"
+	if got := visibleLen(colored); got != 11 {
+		t.Fatalf("expected visibleLen 11 for %q, got %d", colored, got)
+	}
+	fitted := fitVisible(colored, 15)
+	if got := visibleLen(fitted); got != 15 {
+		t.Fatalf("expected fitted visibleLen 15, got %d", got)
+	}
+}
+
+func TestLiveTUI_FrameLayoutResponsiveAndNoPanic(t *testing.T) {
+	tick := ipc.LiveTick{
+		Timestamp: time.Date(2026, 12, 16, 10, 42, 15, 0, time.UTC),
+		Samples: []ipc.LiveSample{
+			{App: "firefox", Iface: "wlan0", RXBytes: 2 * 1024 * 1024, TXBytes: 100 * 1024},
+			{App: "curl", Iface: "wlan0", RXBytes: 0, TXBytes: 0},
+		},
+	}
+
+	sess := newLiveSession("wlan0", "wan", 0, false, false, false)
+	sess.useColor = true
+	sess.termSizeFn = func() (int, int) { return 110, 30 }
+
+	var wide bytes.Buffer
+	if err := sess.RenderTick(&wide, tick); err != nil {
+		t.Fatalf("RenderTick wide: %v", err)
+	}
+	frame := wide.String()
+	if !strings.HasPrefix(frame, "\033[H") || strings.Contains(frame, "\033[2J") {
+		t.Fatalf("expected flicker-free \\033[H without \\033[2J")
+	}
+	plain := stripANSI(frame)
+	for _, want := range []string{"netlog top", "SESSION & FILTERS", "ACTIVE APPLICATIONS (2)", "SESSION RX", "SESSION TX", "firefox"} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("expected %q in wide frame:\n%s", want, plain)
+		}
+	}
+	for _, ln := range strings.Split(strings.TrimSuffix(plain, "\n"), "\n") {
+		if strings.HasPrefix(ln, "╭") || strings.HasPrefix(ln, "│") || strings.HasPrefix(ln, "╰") {
+			if w := visibleLen(ln); w != 110 {
+				t.Fatalf("expected boxed line width 110, got %d for %q", w, ln)
+			}
+		}
+	}
+
+	// Narrow layout (< 90 cols) hides SESSION RX/TX and uses compact top bar
+	sess.termSizeFn = func() (int, int) { return 75, 20 }
+	var narrow bytes.Buffer
+	if err := sess.RenderTick(&narrow, tick); err != nil {
+		t.Fatalf("RenderTick narrow: %v", err)
+	}
+	narrowPlain := stripANSI(narrow.String())
+	if strings.Contains(narrowPlain, "SESSION & FILTERS") || strings.Contains(narrowPlain, "SESSION RX") {
+		t.Fatalf("expected compact layout on 75-col terminal:\n%s", narrowPlain)
+	}
+
+	// Extremely small terminal (< 50 cols) must not panic
+	sess.termSizeFn = func() (int, int) { return 35, 12 }
+	var tiny bytes.Buffer
+	if err := sess.RenderTick(&tiny, tick); err != nil {
+		t.Fatalf("RenderTick tiny: %v", err)
+	}
+}
