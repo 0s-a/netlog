@@ -495,3 +495,66 @@ func TestLiveTUI_FrameLayoutResponsiveAndNoPanic(t *testing.T) {
 		t.Fatalf("RenderTick tiny: %v", err)
 	}
 }
+
+func TestLiveTUI_KeyboardShortcuts(t *testing.T) {
+	sess := newLiveSession("wlan0", "wan", 0, false, false, false)
+	sess.interactive = true
+	sess.termSizeFn = func() (int, int) { return 110, 30 }
+
+	tick := ipc.LiveTick{
+		Timestamp: time.Date(2026, 12, 16, 10, 42, 15, 0, time.UTC),
+		Samples: []ipc.LiveSample{
+			{App: "firefox", Iface: "wlan0", Proto: "tcp", RXBytes: 2048, TXBytes: 512},
+		},
+	}
+
+	var out bytes.Buffer
+	if err := sess.RenderTick(&out, tick); err != nil {
+		t.Fatalf("RenderTick: %v", err)
+	}
+
+	// Cycle sort: total -> rx -> tx -> name -> total
+	sess.HandleKey('s', &out)
+	if sess.sortBy != "rx" {
+		t.Fatalf("expected sortBy=rx after 's', got %q", sess.sortBy)
+	}
+	// Cycle proto: all -> tcp -> udp
+	sess.HandleKey('p', &out)
+	if sess.proto != "tcp" {
+		t.Fatalf("expected proto=tcp after 'p', got %q", sess.proto)
+	}
+	// Cycle scope: wan -> lan -> all
+	sess.HandleKey('w', &out)
+	if sess.scope != "lan" {
+		t.Fatalf("expected scope=lan after 'w', got %q", sess.scope)
+	}
+
+	// Pause with Space: subsequent RenderTick must not increment sessionRX
+	out.Reset()
+	sess.HandleKey(' ', &out)
+	if !sess.paused || !strings.Contains(stripANSI(out.String()), "[PAUSED]") {
+		t.Fatalf("expected [PAUSED] state after Space")
+	}
+	prevSessRX := sess.sessionRX
+	if err := sess.RenderTick(&out, tick); err != nil {
+		t.Fatalf("RenderTick while paused: %v", err)
+	}
+	if sess.sessionRX != prevSessRX {
+		t.Fatalf("expected sessionRX to remain %d while paused, got %d", prevSessRX, sess.sessionRX)
+	}
+
+	// Unpause and reset with 'r'
+	sess.HandleKey(' ', &out)
+	sess.HandleKey('r', &out)
+	if sess.sessionRX != 0 || sess.peakTotal != 0 || len(sess.sessionByApp) != 0 {
+		t.Fatalf("expected session counters to reset after 'r', got rx=%d peak=%d apps=%d",
+			sess.sessionRX, sess.peakTotal, len(sess.sessionByApp))
+	}
+
+	// Quit keys
+	for _, k := range []byte{'q', 'Q', 0x1b, 0x03} {
+		if !sess.HandleKey(k, &out) {
+			t.Fatalf("expected key %#x to trigger quit", k)
+		}
+	}
+}

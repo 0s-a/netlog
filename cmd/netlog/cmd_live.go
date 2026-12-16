@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -63,6 +64,7 @@ func newLiveCmd(out io.Writer, opts *rootOptions) *cobra.Command {
 			}
 
 			tty := isTTY(out)
+			stdinTTY := isTTY(os.Stdin)
 			effectiveStream := stream || !tty
 			useColor := !resolveNoColor(out, opts) && !effectiveStream && format != "json"
 
@@ -82,6 +84,18 @@ func newLiveCmd(out io.Writer, opts *rootOptions) *cobra.Command {
 			state.noHeader = opts.NoHeader
 			state.useColor = useColor
 			state.interval = interval
+
+			if !effectiveStream && format != "json" && tty && stdinTTY {
+				if restore, err := enableRawMode(int(os.Stdin.Fd())); err == nil {
+					defer restore()
+					state.interactive = true
+					go readKeysLoop(ctx, os.Stdin, func(b byte) {
+						if state.HandleKey(b, out) {
+							stop()
+						}
+					})
+				}
+			}
 
 			runStream := func() error {
 				if interval <= time.Second {
@@ -148,6 +162,7 @@ type liveRow struct {
 }
 
 type liveSession struct {
+	mu           sync.Mutex
 	iface        string
 	scope        string
 	proto        string
@@ -158,6 +173,8 @@ type liveSession struct {
 	jsonOut      bool
 	noHeader     bool
 	useColor     bool
+	interactive  bool
+	paused       bool
 	interval     time.Duration
 	sessionByApp map[string]sessionAppTotals
 	sessionRX    uint64
@@ -165,6 +182,7 @@ type liveSession struct {
 	peakTotal    uint64
 	rxHistory    []uint64
 	txHistory    []uint64
+	lastTick     *ipc.LiveTick
 	termSizeFn   func() (int, int)
 }
 
@@ -208,6 +226,53 @@ func (s *liveSession) RenderTick(out io.Writer, tick ipc.LiveTick) error {
 		return json.NewEncoder(out).Encode(tick)
 	}
 
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.paused {
+		return nil
+	}
+
+	tickCopy := tick
+	s.lastTick = &tickCopy
+
+	for _, sample := range tick.Samples {
+		if s.iface != "" && sample.Iface != s.iface {
+			continue
+		}
+		if !matchScope(s.scope, sample.IsLAN) {
+			continue
+		}
+		if !matchProto(s.proto, sample.Proto) {
+			continue
+		}
+		st := s.sessionByApp[sample.App]
+		st.rx += sample.RXBytes
+		st.tx += sample.TXBytes
+		s.sessionByApp[sample.App] = st
+		s.sessionRX += sample.RXBytes
+		s.sessionTX += sample.TXBytes
+	}
+
+	rows, totalRX, totalTX := s.computeRowsLocked(tick)
+	totalRate := totalRX + totalTX
+	if totalRate > s.peakTotal {
+		s.peakTotal = totalRate
+	}
+	s.rxHistory = appendHistory(s.rxHistory, totalRX, sparklineWidth)
+	s.txHistory = appendHistory(s.txHistory, totalTX, sparklineWidth)
+
+	if s.stream {
+		return s.renderStream(out, tick, rows, totalRX, totalTX)
+	}
+
+	cols, termRows := s.getTermSize(out)
+	frame := s.buildTUIFrame(tick, rows, totalRX, totalTX, cols, termRows)
+	_, err := out.Write(frame)
+	return err
+}
+
+func (s *liveSession) computeRowsLocked(tick ipc.LiveTick) ([]liveRow, uint64, uint64) {
 	type agg struct {
 		rx uint64
 		tx uint64
@@ -230,21 +295,7 @@ func (s *liveSession) RenderTick(out io.Writer, tick ipc.LiveTick) error {
 		byApp[sample.App] = a
 		totalRX += sample.RXBytes
 		totalTX += sample.TXBytes
-
-		st := s.sessionByApp[sample.App]
-		st.rx += sample.RXBytes
-		st.tx += sample.TXBytes
-		s.sessionByApp[sample.App] = st
-		s.sessionRX += sample.RXBytes
-		s.sessionTX += sample.TXBytes
 	}
-
-	totalRate := totalRX + totalTX
-	if totalRate > s.peakTotal {
-		s.peakTotal = totalRate
-	}
-	s.rxHistory = appendHistory(s.rxHistory, totalRX, sparklineWidth)
-	s.txHistory = appendHistory(s.txHistory, totalTX, sparklineWidth)
 
 	rows := make([]liveRow, 0, len(s.sessionByApp))
 	for app, st := range s.sessionByApp {
@@ -285,15 +336,92 @@ func (s *liveSession) RenderTick(out io.Writer, tick ipc.LiveTick) error {
 	if s.limit > 0 && len(rows) > s.limit {
 		rows = rows[:s.limit]
 	}
+	return rows, totalRX, totalTX
+}
 
-	if s.stream {
-		return s.renderStream(out, tick, rows, totalRX, totalTX)
+// HandleKey processes a single raw-mode keypress and returns true if the session should quit.
+func (s *liveSession) HandleKey(b byte, out io.Writer) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	changed := false
+	switch b {
+	case 'q', 'Q', 0x1b, 0x03:
+		return true
+	case 's', 'S':
+		s.sortBy = cycleOption(s.sortBy, []string{"total", "rx", "tx", "name"})
+		changed = true
+	case 'p', 'P':
+		s.proto = cycleOption(s.proto, []string{"all", "tcp", "udp"})
+		changed = true
+	case 'w', 'W':
+		s.scope = cycleOption(s.scope, []string{"wan", "lan", "all"})
+		changed = true
+	case ' ':
+		s.paused = !s.paused
+		changed = true
+	case 'r', 'R':
+		s.sessionByApp = make(map[string]sessionAppTotals)
+		s.sessionRX = 0
+		s.sessionTX = 0
+		s.peakTotal = 0
+		s.rxHistory = nil
+		s.txHistory = nil
+		changed = true
 	}
 
-	cols, termRows := s.getTermSize(out)
-	frame := s.buildTUIFrame(tick, rows, totalRX, totalTX, cols, termRows)
-	_, err := out.Write(frame)
-	return err
+	if changed && s.lastTick != nil && !s.stream && !s.jsonOut {
+		rows, totalRX, totalTX := s.computeRowsLocked(*s.lastTick)
+		cols, termRows := s.getTermSize(out)
+		frame := s.buildTUIFrame(*s.lastTick, rows, totalRX, totalTX, cols, termRows)
+		_, _ = out.Write(frame)
+	}
+	return false
+}
+
+func cycleOption(cur string, order []string) string {
+	for i, v := range order {
+		if v == cur {
+			return order[(i+1)%len(order)]
+		}
+	}
+	return order[0]
+}
+
+func enableRawMode(fd int) (func(), error) {
+	orig, err := unix.IoctlGetTermios(fd, unix.TCGETS)
+	if err != nil {
+		return nil, err
+	}
+	raw := *orig
+	raw.Lflag &^= unix.ECHO | unix.ICANON | unix.ISIG | unix.IEXTEN
+	raw.Iflag &^= unix.IXON | unix.ICRNL
+	raw.Cc[unix.VMIN] = 0
+	raw.Cc[unix.VTIME] = 1
+	if err := unix.IoctlSetTermios(fd, unix.TCSETS, &raw); err != nil {
+		return nil, err
+	}
+	return func() {
+		_ = unix.IoctlSetTermios(fd, unix.TCSETS, orig)
+	}, nil
+}
+
+func readKeysLoop(ctx context.Context, r io.Reader, onKey func(byte)) {
+	var buf [1]byte
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		n, err := r.Read(buf[:])
+		if n > 0 {
+			onKey(buf[0])
+		}
+		if err != nil && !errors.Is(err, syscall.EAGAIN) {
+			return
+		}
+	}
 }
 
 func (s *liveSession) renderStream(out io.Writer, tick ipc.LiveTick, rows []liveRow, totalRX, totalTX uint64) error {
@@ -604,11 +732,27 @@ func (s *liveSession) buildTUIFrame(tick ipc.LiveTick, rows []liveRow, totalRX, 
 
 	lines = append(lines, p.frame("╰"+repeatStr("─", innerW)+"╯"))
 
-	footer := fmt.Sprintf(" %s │ Sort: %s │ Interval: %s │ Ctrl+C to quit",
-		tick.Timestamp.Local().Format("15:04:05"),
-		sortLabel,
-		intervalLabel,
-	)
+	var footer string
+	pauseBadge := ""
+	if s.paused {
+		pauseBadge = " [PAUSED]"
+	}
+	if s.interactive {
+		footer = fmt.Sprintf(" %s%s │ [s] Sort:%s  [p] Proto:%s  [w] Scope:%s  [Space] Pause  [r] Reset  [q] Quit",
+			tick.Timestamp.Local().Format("15:04:05"),
+			pauseBadge,
+			sortLabel,
+			protoLabel,
+			scopeLabel,
+		)
+	} else {
+		footer = fmt.Sprintf(" %s%s │ Sort: %s │ Interval: %s │ Ctrl+C to quit",
+			tick.Timestamp.Local().Format("15:04:05"),
+			pauseBadge,
+			sortLabel,
+			intervalLabel,
+		)
+	}
 	lines = append(lines, p.dim(truncateVisible(footer, cols)))
 
 	var buf bytes.Buffer
