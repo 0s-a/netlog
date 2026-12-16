@@ -72,16 +72,20 @@ func setupTestDB(t *testing.T) *sql.DB {
 		CREATE TABLE traffic_hourly (
 			hour_ts INTEGER NOT NULL,
 			app_name TEXT NOT NULL,
+			iface TEXT NOT NULL DEFAULT '',
+			is_lan INTEGER NOT NULL DEFAULT 0,
 			rx_bytes INTEGER NOT NULL,
 			tx_bytes INTEGER NOT NULL,
-			PRIMARY KEY (hour_ts, app_name)
+			PRIMARY KEY (hour_ts, app_name, iface, is_lan)
 		) WITHOUT ROWID;
 		CREATE TABLE traffic_daily (
 			day_ts INTEGER NOT NULL,
 			app_name TEXT NOT NULL,
+			iface TEXT NOT NULL DEFAULT '',
+			is_lan INTEGER NOT NULL DEFAULT 0,
 			rx_bytes INTEGER NOT NULL,
 			tx_bytes INTEGER NOT NULL,
-			PRIMARY KEY (day_ts, app_name)
+			PRIMARY KEY (day_ts, app_name, iface, is_lan)
 		) WITHOUT ROWID;
 	`)
 	if err != nil {
