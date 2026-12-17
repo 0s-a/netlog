@@ -106,30 +106,39 @@ func newLiveCmd(out io.Writer, opts *rootOptions) *cobra.Command {
 				}
 
 				bucketSec := int64(interval / time.Second)
-				var acc []ipc.LiveSample
+				type aggKey struct {
+					app   string
+					iface string
+					isLAN bool
+					proto string
+				}
+				acc := make(map[aggKey]ipc.LiveSample)
 				var tickCount int64
 				return ipc.StreamLive(ctx, sockPath, func(tick ipc.LiveTick) error {
-					acc = append(acc, tick.Samples...)
+					for _, s := range tick.Samples {
+						k := aggKey{app: s.App, iface: s.Iface, isLAN: s.IsLAN, proto: s.Proto}
+						cur := acc[k]
+						cur.App = s.App
+						cur.Iface = s.Iface
+						cur.IsLAN = s.IsLAN
+						cur.Proto = s.Proto
+						cur.RXBytes += s.RXBytes
+						cur.TXBytes += s.TXBytes
+						acc[k] = cur
+					}
 					tickCount++
 					if tickCount < bucketSec {
 						return nil
 					}
-					averaged := make([]ipc.LiveSample, len(acc))
-					for i, s := range acc {
-						averaged[i] = ipc.LiveSample{
-							App:     s.App,
-							Iface:   s.Iface,
-							IsLAN:   s.IsLAN,
-							Proto:   s.Proto,
-							RXBytes: s.RXBytes / uint64(tickCount),
-							TXBytes: s.TXBytes / uint64(tickCount),
-						}
+					merged := make([]ipc.LiveSample, 0, len(acc))
+					for _, s := range acc {
+						merged = append(merged, s)
 					}
-					acc = acc[:0]
+					clear(acc)
 					tickCount = 0
 					return state.RenderTick(out, ipc.LiveTick{
 						Timestamp: tick.Timestamp,
-						Samples:   averaged,
+						Samples:   merged,
 					})
 				})
 			}
@@ -298,14 +307,23 @@ func (s *liveSession) computeRowsLocked(tick ipc.LiveTick) ([]liveRow, uint64, u
 		totalTX += sample.TXBytes
 	}
 
+	div := uint64(1)
+	if s.interval > time.Second {
+		div = uint64(s.interval / time.Second)
+	}
+	totalRX /= div
+	totalTX /= div
+
 	rows := make([]liveRow, 0, len(s.sessionByApp))
 	for app, st := range s.sessionByApp {
 		a := byApp[app]
+		rxRate := a.rx / div
+		txRate := a.tx / div
 		rows = append(rows, liveRow{
 			app:       app,
-			rxRate:    a.rx,
-			txRate:    a.tx,
-			totalRate: a.rx + a.tx,
+			rxRate:    rxRate,
+			txRate:    txRate,
+			totalRate: rxRate + txRate,
 			sessionRX: st.rx,
 			sessionTX: st.tx,
 		})
@@ -368,6 +386,9 @@ func (s *liveSession) HandleKey(b byte, out io.Writer) bool {
 		s.peakTotal = 0
 		s.rxHistory = nil
 		s.txHistory = nil
+		if s.paused {
+			s.lastTick = &ipc.LiveTick{Timestamp: time.Now()}
+		}
 		changed = true
 	}
 
@@ -387,61 +408,6 @@ func cycleOption(cur string, order []string) string {
 		}
 	}
 	return order[0]
-}
-
-func enableRawMode(fd int) (func(), error) {
-	orig, err := unix.IoctlGetTermios(fd, unix.TCGETS)
-	if err != nil {
-		return nil, err
-	}
-	raw := *orig
-	raw.Lflag &^= unix.ECHO | unix.ICANON | unix.ISIG | unix.IEXTEN
-	raw.Iflag &^= unix.IXON | unix.ICRNL
-	raw.Cc[unix.VMIN] = 1
-	raw.Cc[unix.VTIME] = 0
-	if err := unix.IoctlSetTermios(fd, unix.TCSETS, &raw); err != nil {
-		return nil, err
-	}
-	return func() {
-		_ = unix.IoctlSetTermios(fd, unix.TCSETS, orig)
-	}, nil
-}
-
-func readKeysLoopFD(ctx context.Context, fd int, onKey func(byte)) {
-	var buf [1]byte
-	fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
-	for {
-		if ctx.Err() != nil {
-			return
-		}
-		n, err := unix.Poll(fds, 100)
-		if err != nil {
-			if errors.Is(err, unix.EINTR) {
-				continue
-			}
-			return
-		}
-		if n == 0 {
-			continue
-		}
-		if fds[0].Revents&(unix.POLLERR|unix.POLLNVAL) != 0 {
-			return
-		}
-		if fds[0].Revents&unix.POLLIN != 0 {
-			nr, rerr := unix.Read(fd, buf[:])
-			if nr > 0 {
-				onKey(buf[0])
-				continue
-			}
-			if rerr != nil && (errors.Is(rerr, unix.EINTR) || errors.Is(rerr, unix.EAGAIN)) {
-				continue
-			}
-			return
-		}
-		if fds[0].Revents&unix.POLLHUP != 0 {
-			return
-		}
-	}
 }
 
 func (s *liveSession) renderStream(out io.Writer, tick ipc.LiveTick, rows []liveRow, totalRX, totalTX uint64) error {
@@ -637,6 +603,9 @@ func (s *liveSession) buildTUIFrame(tick ipc.LiveTick, rows []liveRow, totalRX, 
 	// Middle panel: Active Applications
 	innerW := cols - 2
 	appsTitle := fmt.Sprintf(" ACTIVE APPLICATIONS (%d) ", len(rows))
+	if visibleLen(appsTitle) > innerW-1 {
+		appsTitle = truncateVisible(appsTitle, innerW-1)
+	}
 	lines = append(lines, p.frame("╭─")+p.title(appsTitle)+p.frame(repeatStr("─", innerW-visibleLen(appsTitle)-1)+"╮"))
 
 	showSessionCols := cols >= 95

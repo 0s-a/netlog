@@ -31,6 +31,8 @@ type TrafficSink interface {
 	Close() error
 }
 
+const maxPendingEntries = 8192
+
 type pendingKey struct {
 	hourTS int64
 	app    string
@@ -181,21 +183,11 @@ func (d *Daemon) sampleLive() error {
 
 	samples := make([]ipc.LiveSample, 0, len(records))
 	d.mu.Lock()
+	d.accumulatePendingLocked(records)
 	for _, r := range records {
 		if r.RXBytes == 0 && r.TXBytes == 0 {
 			continue
 		}
-		k := pendingKey{hourTS: r.HourTS, app: r.AppName, iface: r.Iface, isLAN: r.IsLAN, proto: r.Proto}
-		acc := d.pending[k]
-		acc.HourTS = r.HourTS
-		acc.AppName = r.AppName
-		acc.Iface = r.Iface
-		acc.IsLAN = r.IsLAN
-		acc.Proto = r.Proto
-		acc.RXBytes += r.RXBytes
-		acc.TXBytes += r.TXBytes
-		d.pending[k] = acc
-
 		samples = append(samples, ipc.LiveSample{
 			App:     r.AppName,
 			Iface:   r.Iface,
@@ -217,6 +209,46 @@ func (d *Daemon) sampleLive() error {
 	return nil
 }
 
+func (d *Daemon) accumulatePendingLocked(records []storage.TrafficRecord) {
+	warned := false
+	for _, r := range records {
+		if r.RXBytes == 0 && r.TXBytes == 0 {
+			continue
+		}
+		k := pendingKey{hourTS: r.HourTS, app: r.AppName, iface: r.Iface, isLAN: r.IsLAN, proto: r.Proto}
+		acc, exists := d.pending[k]
+		if !exists && len(d.pending) >= maxPendingEntries {
+			if !warned {
+				d.logger.Warn("pending buffer cap reached; evicting oldest entry", "cap", maxPendingEntries)
+				warned = true
+			}
+			d.evictOldestPendingLocked()
+		}
+		acc.HourTS = r.HourTS
+		acc.AppName = r.AppName
+		acc.Iface = r.Iface
+		acc.IsLAN = r.IsLAN
+		acc.Proto = r.Proto
+		acc.RXBytes += r.RXBytes
+		acc.TXBytes += r.TXBytes
+		d.pending[k] = acc
+	}
+}
+
+func (d *Daemon) evictOldestPendingLocked() {
+	var oldestKey pendingKey
+	first := true
+	for k := range d.pending {
+		if first || k.hourTS < oldestKey.hourTS {
+			oldestKey = k
+			first = false
+		}
+	}
+	if !first {
+		delete(d.pending, oldestKey)
+	}
+}
+
 func (d *Daemon) flushOnce(ctx context.Context) error {
 	now := d.now()
 	records, err := d.src.Flush(now)
@@ -225,34 +257,46 @@ func (d *Daemon) flushOnce(ctx context.Context) error {
 	}
 
 	d.mu.Lock()
-	for _, r := range records {
-		if r.RXBytes == 0 && r.TXBytes == 0 {
-			continue
-		}
-		k := pendingKey{hourTS: r.HourTS, app: r.AppName, iface: r.Iface, isLAN: r.IsLAN}
-		acc := d.pending[k]
-		acc.HourTS = r.HourTS
-		acc.AppName = r.AppName
-		acc.Iface = r.Iface
-		acc.IsLAN = r.IsLAN
-		acc.RXBytes += r.RXBytes
-		acc.TXBytes += r.TXBytes
-		d.pending[k] = acc
-	}
-
+	d.accumulatePendingLocked(records)
 	merged := make([]storage.TrafficRecord, 0, len(d.pending))
 	for _, rec := range d.pending {
 		merged = append(merged, rec)
 	}
-	clear(d.pending)
+	d.mu.Unlock()
+
+	if len(merged) > 0 {
+		if err := d.sink.UpsertBatch(ctx, merged); err != nil {
+			return err
+		}
+	}
+
+	d.mu.Lock()
+	for _, rec := range merged {
+		k := pendingKey{hourTS: rec.HourTS, app: rec.AppName, iface: rec.Iface, isLAN: rec.IsLAN, proto: rec.Proto}
+		cur, ok := d.pending[k]
+		if !ok {
+			continue
+		}
+		if cur.RXBytes <= rec.RXBytes && cur.TXBytes <= rec.TXBytes {
+			delete(d.pending, k)
+			continue
+		}
+		if cur.RXBytes > rec.RXBytes {
+			cur.RXBytes -= rec.RXBytes
+		} else {
+			cur.RXBytes = 0
+		}
+		if cur.TXBytes > rec.TXBytes {
+			cur.TXBytes -= rec.TXBytes
+		} else {
+			cur.TXBytes = 0
+		}
+		d.pending[k] = cur
+	}
 	t := now
 	d.lastFlushAt = &t
 	d.mu.Unlock()
-
-	if len(merged) == 0 {
-		return nil
-	}
-	return d.sink.UpsertBatch(ctx, merged)
+	return nil
 }
 
 func (d *Daemon) pruneOnce(ctx context.Context) {

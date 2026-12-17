@@ -106,7 +106,8 @@ install_from_dir() {
         echo "Preserving existing /etc/netlog/config.toml"
     fi
 
-    install -m 0644 "${pkg_dir}/netlogd.service" /etc/systemd/system/netlogd.service
+    sed "s|^ExecStart=/usr/local/bin/netlogd|ExecStart=${PREFIX}/netlogd|" "${pkg_dir}/netlogd.service" > /etc/systemd/system/netlogd.service
+    chmod 0644 /etc/systemd/system/netlogd.service
 
     local target_user="${SUDO_USER:-}"
     if [ -n "$target_user" ] && [ "$target_user" != "root" ]; then
@@ -167,6 +168,11 @@ do_install() {
             echo "Error: could not resolve latest release tag for ${REPO}." >&2
             exit 1
         fi
+    fi
+
+    if ! printf '%s' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$'; then
+        echo "Invalid release version tag: ${VERSION}" >&2
+        exit 1
     fi
 
     local tmpdir

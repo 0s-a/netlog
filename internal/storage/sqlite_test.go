@@ -118,8 +118,8 @@ func TestPruneOlderThan(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PruneOlderThan: %v", err)
 	}
-	if deleted != 1 {
-		t.Fatalf("expected 1 deleted row, got %d", deleted)
+	if deleted != 2 {
+		t.Fatalf("expected 2 deleted rows (hourly + daily), got %d", deleted)
 	}
 
 	var remaining int
@@ -200,8 +200,8 @@ func TestUpsertBatch_SeparatesLANAndWAN(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SchemaVersion: %v", err)
 	}
-	if ver != 5 {
-		t.Fatalf("expected schema version 5, got %d", ver)
+	if ver != 6 {
+		t.Fatalf("expected schema version 6, got %d", ver)
 	}
 
 	hour := storage.HourBucket(time.Now().UTC())

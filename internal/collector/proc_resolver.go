@@ -76,6 +76,18 @@ func NewProcResolverWithReader(
 	now func() time.Time,
 	readlink func(string) (string, error),
 ) *ProcResolver {
+	if maxSize <= 0 {
+		maxSize = 4096
+	}
+	if ttl <= 0 {
+		ttl = 5 * time.Minute
+	}
+	if now == nil {
+		now = time.Now
+	}
+	if readlink == nil {
+		readlink = os.Readlink
+	}
 	return &ProcResolver{
 		cache:    make(map[procCacheKey]cacheEntry, 256),
 		maxSize:  maxSize,
@@ -111,11 +123,20 @@ func buildGroupRules(groupApps bool, customGroups map[string]string) []appGroupR
 		})
 	}
 
+	trimmedCustom := make(map[string]string, len(customGroups))
 	for p, g := range customGroups {
+		tp := strings.TrimSpace(p)
+		if tp == "" {
+			continue
+		}
+		trimmedCustom[tp] = strings.TrimSpace(g)
+	}
+
+	for p, g := range trimmedCustom {
 		addRule(p, g, true)
 	}
 	for p, g := range defaultAppGroups {
-		if _, overridden := customGroups[p]; !overridden {
+		if _, overridden := trimmedCustom[p]; !overridden {
 			addRule(p, g, false)
 		}
 	}
@@ -171,12 +192,19 @@ func (r *ProcResolver) Resolve(tgid uint32, fallbackComm string) string {
 
 	exePath, err := r.readlink(fmt.Sprintf("/proc/%d/exe", tgid))
 	resolved := comm
+	entryTTL := r.ttl
+	exeResolved := false
 	if err == nil && exePath != "" {
 		exePath = strings.TrimSuffix(exePath, " (deleted)")
 		base := filepath.Base(exePath)
 		if base != "" && base != "." && base != "/" {
 			resolved = base
+			exeResolved = true
 		}
+	}
+	if !exeResolved && entryTTL > 15*time.Second {
+		// Short TTL for exited or unreadable processes avoids polluting the cache.
+		entryTTL = 15 * time.Second
 	}
 	if resolved == "" {
 		resolved = fmt.Sprintf("pid-%d", tgid)
@@ -185,12 +213,21 @@ func (r *ProcResolver) Resolve(tgid uint32, fallbackComm string) string {
 
 	r.mu.Lock()
 	if len(r.cache) >= r.maxSize {
-		// Simple bounded reset avoids unbounded RSS growth on long-running daemons.
-		clear(r.cache)
+		for k, v := range r.cache {
+			if !now.Before(v.expiresAt) {
+				delete(r.cache, k)
+			}
+		}
+		if len(r.cache) >= r.maxSize {
+			for k := range r.cache {
+				delete(r.cache, k)
+				break
+			}
+		}
 	}
 	r.cache[cacheKey] = cacheEntry{
 		name:      resolved,
-		expiresAt: now.Add(r.ttl),
+		expiresAt: now.Add(entryTTL),
 	}
 	r.mu.Unlock()
 

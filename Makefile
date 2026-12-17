@@ -1,6 +1,8 @@
 CGO_ENABLED ?= 0
 GO ?= go
 BPFTOOL ?= $(shell command -v bpftool 2>/dev/null || echo /usr/sbin/bpftool)
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo v1.0.0-dev)
+LDFLAGS := -s -w -X main.Version=$(VERSION)
 
 .PHONY: all vmlinux generate build man install uninstall test test-race test-integration vet clean
 
@@ -15,8 +17,8 @@ generate:
 
 build:
 	@mkdir -p bin
-	CGO_ENABLED=$(CGO_ENABLED) $(GO) build -trimpath -ldflags="-s -w" -o bin/netlogd ./cmd/netlogd
-	CGO_ENABLED=$(CGO_ENABLED) $(GO) build -trimpath -ldflags="-s -w" -o bin/netlog ./cmd/netlog
+	CGO_ENABLED=$(CGO_ENABLED) $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o bin/netlogd ./cmd/netlogd
+	CGO_ENABLED=$(CGO_ENABLED) $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o bin/netlog ./cmd/netlog
 
 man: build
 	./bin/netlog man --dir bin/man

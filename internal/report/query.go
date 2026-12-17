@@ -62,10 +62,7 @@ func endOfDay(t time.Time) time.Time {
 }
 
 func TodayPeriod(now time.Time) Period {
-	loc := now.Location()
-	from := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
-	to := from.Add(24*time.Hour - time.Second)
-	return Period{From: from, To: to}
+	return Period{From: startOfDay(now), To: endOfDay(now)}
 }
 
 func DaysPeriod(now time.Time, days int) (Period, error) {
@@ -139,7 +136,7 @@ func resolveScopeFilter(scope string) (string, []any, error) {
 }
 
 func QuerySummary(ctx context.Context, db *sql.DB, p Period, limit int) (SummaryReport, error) {
-	return QuerySummaryScoped(ctx, db, p, limit, "", "wan")
+	return QuerySummaryWithFilters(ctx, db, p, limit, "", "wan", "all")
 }
 
 func resolveProtoFilter(proto string) (string, []any, error) {
@@ -153,14 +150,6 @@ func resolveProtoFilter(proto string) (string, []any, error) {
 	default:
 		return "", nil, fmt.Errorf("invalid proto %q: must be 'tcp', 'udp', or 'all'", proto)
 	}
-}
-
-func QuerySummaryFiltered(ctx context.Context, db *sql.DB, p Period, limit int, iface string) (SummaryReport, error) {
-	return QuerySummaryWithFilters(ctx, db, p, limit, iface, "wan", "all")
-}
-
-func QuerySummaryScoped(ctx context.Context, db *sql.DB, p Period, limit int, iface, scope string) (SummaryReport, error) {
-	return QuerySummaryWithFilters(ctx, db, p, limit, iface, scope, "all")
 }
 
 // QueryOptions configures filtering and sorting for summary queries.
@@ -358,14 +347,6 @@ func QuerySummaryWithOptions(ctx context.Context, db *sql.DB, p Period, opts Que
 
 func QueryApp(ctx context.Context, db *sql.DB, appName string, p Period, groupBy string) (AppReport, error) {
 	return QueryAppWithFilters(ctx, db, appName, p, groupBy, "", "wan", "all")
-}
-
-func QueryAppFiltered(ctx context.Context, db *sql.DB, appName string, p Period, groupBy string, iface string) (AppReport, error) {
-	return QueryAppWithFilters(ctx, db, appName, p, groupBy, iface, "wan", "all")
-}
-
-func QueryAppScoped(ctx context.Context, db *sql.DB, appName string, p Period, groupBy string, iface, scope string) (AppReport, error) {
-	return QueryAppWithFilters(ctx, db, appName, p, groupBy, iface, scope, "all")
 }
 
 func QueryAppWithFilters(ctx context.Context, db *sql.DB, appName string, p Period, groupBy string, iface, scope, proto string) (AppReport, error) {

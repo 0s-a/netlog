@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"io"
 	"time"
 
@@ -65,11 +64,7 @@ func newTodayCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobr
 }
 
 func newReportCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobra.Command {
-	var days int
-	var month string
-	var from string
-	var to string
-	var last string
+	var r rangeOptions
 	var f filterOptions
 	var chart bool
 
@@ -82,49 +77,9 @@ func newReportCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cob
 				return err
 			}
 
-			hasDays := days > 0
-			hasMonth := month != ""
-			hasRange := from != "" || to != ""
-			hasLast := last != ""
-
-			activeModes := 0
-			if hasDays {
-				activeModes++
-			}
-			if hasMonth {
-				activeModes++
-			}
-			if hasRange {
-				activeModes++
-			}
-			if hasLast {
-				activeModes++
-			}
-
-			if activeModes > 1 {
-				return usageErr(fmt.Errorf("specify only one of --days, --month, --last, or --from/--to"))
-			}
-
-			if (from != "") != (to != "") {
-				return usageErr(fmt.Errorf("both --from and --to are required together"))
-			}
-
-			now := nowFn()
-			loc := now.Location()
-			var period report.Period
-			if activeModes == 0 {
-				period, err = report.DaysPeriod(now, 7)
-			} else if hasDays {
-				period, err = report.DaysPeriod(now, days)
-			} else if hasMonth {
-				period, err = report.MonthPeriod(month, loc)
-			} else if hasLast {
-				period, err = report.LastPeriod(now, last)
-			} else {
-				period, err = report.DateRangePeriod(from, to, loc)
-			}
+			period, err := resolveReportPeriod(cmd, nowFn, r, 7)
 			if err != nil {
-				return usageErr(err)
+				return err
 			}
 
 			store, err := openDB(cmd, opts)
@@ -148,11 +103,7 @@ func newReportCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cob
 		},
 	}
 
-	cmd.Flags().IntVar(&days, "days", 0, "report over the last N days")
-	cmd.Flags().StringVar(&month, "month", "", "report over a specific month (YYYY-MM)")
-	cmd.Flags().StringVar(&from, "from", "", "start date for custom range (YYYY-MM-DD)")
-	cmd.Flags().StringVar(&to, "to", "", "end date for custom range (YYYY-MM-DD)")
-	cmd.Flags().StringVar(&last, "last", "", "relative lookback duration (e.g. 24h, 7d, 30d)")
+	registerRangeFlags(cmd, &r, 0, true)
 	addFilterFlags(cmd, &f, true)
 	cmd.Flags().BoolVarP(&chart, "chart", "c", false, "include percentage share bars in table output")
 

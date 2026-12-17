@@ -173,6 +173,12 @@ ALTER TABLE traffic_daily_v5 RENAME TO traffic_daily;
 CREATE INDEX IF NOT EXISTS idx_traffic_daily_iface_day ON traffic_daily (iface, day_ts);
 `,
 	},
+	{
+		version: 6,
+		sql: `
+CREATE INDEX IF NOT EXISTS idx_traffic_daily_app ON traffic_daily (app_name, day_ts);
+`,
+	},
 }
 
 func applyMigrations(ctx context.Context, db *sql.DB) error {

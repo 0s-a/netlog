@@ -1,6 +1,11 @@
 package bpf
 
-import "testing"
+import (
+	"testing"
+	"unsafe"
+
+	"github.com/cilium/ebpf"
+)
 
 func TestLoadNetlogSpec(t *testing.T) {
 	spec, err := LoadNetlog()
@@ -21,8 +26,19 @@ func TestLoadNetlogSpec(t *testing.T) {
 		}
 	}
 
-	if _, ok := spec.Maps[NetlogMapTrafficStats]; !ok {
+	trafficMap, ok := spec.Maps[NetlogMapTrafficStats]
+	if !ok {
 		t.Errorf("missing expected eBPF map %q", NetlogMapTrafficStats)
+	} else {
+		if trafficMap.Type != ebpf.PerCPUHash {
+			t.Errorf("expected traffic_stats type PerCPUHash, got %v", trafficMap.Type)
+		}
+		if trafficMap.MaxEntries != 4096 {
+			t.Errorf("expected traffic_stats max_entries 4096, got %d", trafficMap.MaxEntries)
+		}
+	}
+	if got := unsafe.Sizeof(NetlogTrafficKeyT{}); got != 28 {
+		t.Errorf("expected NetlogTrafficKeyT size 28 bytes, got %d", got)
 	}
 	if _, ok := spec.Maps[NetlogMapDiagStats]; !ok {
 		t.Errorf("missing expected eBPF map %q", NetlogMapDiagStats)

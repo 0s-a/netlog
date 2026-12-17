@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"time"
@@ -39,7 +40,7 @@ func OpenWrite(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("create db directory: %w", err)
 	}
 
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=cache_size(-1000)", dbPath)
+	dsn := sqliteURI(dbPath, "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=cache_size(-1000)")
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite write %q: %w", dbPath, err)
@@ -66,7 +67,7 @@ func OpenReadOnly(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("stat db %q: %w", dbPath, err)
 	}
 
-	dsn := fmt.Sprintf("file:%s?_pragma=query_only(ON)&_pragma=busy_timeout(5000)&_pragma=cache_size(-1000)", dbPath)
+	dsn := sqliteURI(dbPath, "_pragma=query_only(ON)&_pragma=busy_timeout(5000)&_pragma=cache_size(-1000)")
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite read %q: %w", dbPath, err)
@@ -80,6 +81,15 @@ func OpenReadOnly(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("ping sqlite %q: %w", dbPath, err)
 	}
 	return &Store{db: db}, nil
+}
+
+func sqliteURI(dbPath, rawQuery string) string {
+	u := url.URL{
+		Scheme:   "file",
+		Path:     dbPath,
+		RawQuery: rawQuery,
+	}
+	return u.String()
 }
 
 // Close closes the underlying database connection pool.

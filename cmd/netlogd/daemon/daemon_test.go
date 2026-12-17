@@ -2,6 +2,8 @@ package netlogd
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -146,4 +148,78 @@ func TestDaemonPrunesOnStartup(t *testing.T) {
 			t.Errorf("expected PruneOlderThan not to be called, got cutoffs: %v", sink.pruneCutoffs)
 		}
 	})
+}
+
+func TestFlushOnce_PreservesProtoAndRetainsOnError(t *testing.T) {
+	src := &fakeSource{
+		records: []storage.TrafficRecord{
+			{HourTS: 1000, AppName: "curl", Iface: "eth0", Proto: "tcp", RXBytes: 100, TXBytes: 50},
+			{HourTS: 1000, AppName: "curl", Iface: "eth0", Proto: "udp", RXBytes: 200, TXBytes: 75},
+		},
+	}
+	sink := &fakeSink{upsertErr: errors.New("db locked")}
+	d := NewDaemon(src, sink, config.Config{}, nil)
+
+	if err := d.flushOnce(context.Background()); err == nil {
+		t.Fatal("expected error from flushOnce when UpsertBatch fails")
+	}
+	if len(d.pending) != 2 {
+		t.Fatalf("expected 2 pending entries retained on error, got %d", len(d.pending))
+	}
+	if d.lastFlushAt != nil {
+		t.Fatalf("expected lastFlushAt to remain nil on failed flush")
+	}
+
+	sink.mu.Lock()
+	sink.upsertErr = nil
+	sink.upserted = nil
+	sink.mu.Unlock()
+	src.mu.Lock()
+	src.records = nil
+	src.mu.Unlock()
+
+	if err := d.flushOnce(context.Background()); err != nil {
+		t.Fatalf("unexpected error on retry flushOnce: %v", err)
+	}
+	if len(d.pending) != 0 {
+		t.Fatalf("expected pending cleared after successful flush, got %d", len(d.pending))
+	}
+	if d.lastFlushAt == nil {
+		t.Fatalf("expected lastFlushAt updated after successful flush")
+	}
+
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	if len(sink.upserted) != 2 {
+		t.Fatalf("expected 2 upserted records, got %d", len(sink.upserted))
+	}
+	protos := map[string]bool{}
+	for _, r := range sink.upserted {
+		protos[r.Proto] = true
+	}
+	if !protos["tcp"] || !protos["udp"] {
+		t.Fatalf("expected both tcp and udp protos preserved, got %v", protos)
+	}
+}
+
+func TestAccumulatePending_Cap(t *testing.T) {
+	d := NewDaemon(&fakeSource{}, &fakeSink{}, config.Config{}, nil)
+	recs := make([]storage.TrafficRecord, 0, maxPendingEntries+50)
+	for i := 0; i < maxPendingEntries+50; i++ {
+		recs = append(recs, storage.TrafficRecord{
+			HourTS:  int64(i),
+			AppName: fmt.Sprintf("app-%d", i),
+			Iface:   "eth0",
+			Proto:   "tcp",
+			RXBytes: 1,
+		})
+	}
+	d.mu.Lock()
+	d.accumulatePendingLocked(recs)
+	n := len(d.pending)
+	d.mu.Unlock()
+
+	if n != maxPendingEntries {
+		t.Fatalf("expected pending capped at %d, got %d", maxPendingEntries, n)
+	}
 }

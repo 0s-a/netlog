@@ -9,7 +9,6 @@ import (
 	"os"
 	"time"
 
-	"github.com/husam/netlog/internal/config"
 	"github.com/husam/netlog/internal/ipc"
 	"github.com/husam/netlog/internal/report"
 	"github.com/husam/netlog/internal/storage"
@@ -44,21 +43,22 @@ func newDoctorCmd(out io.Writer, opts *rootOptions) *cobra.Command {
 				return usageErr(fmt.Errorf("--format csv is not supported for doctor"))
 			}
 
-			dbPath := opts.DBPath
-			if dbPath == "" {
-				cfgPath, explicit := resolveConfigPath(cmd, opts)
-				cfg, err := config.LoadOrDefault(cfgPath, explicit)
-				if err != nil {
-					return usageErr(err)
-				}
-				dbPath = cfg.Storage.DBPath
+			dbPath, err := resolveDBPath(cmd, opts)
+			if err != nil {
+				return err
 			}
 
 			rep := runDoctorChecks(cmd.Context(), sockPath, dbPath)
 			if format == "json" {
 				enc := json.NewEncoder(out)
 				enc.SetIndent("", "  ")
-				return enc.Encode(rep)
+				if err := enc.Encode(rep); err != nil {
+					return err
+				}
+				if rep.Failures > 0 {
+					return fmt.Errorf("doctor found %d failing check(s)", rep.Failures)
+				}
+				return nil
 			}
 
 			for _, c := range rep.Checks {

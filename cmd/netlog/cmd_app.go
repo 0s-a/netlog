@@ -11,10 +11,7 @@ import (
 )
 
 func newAppCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobra.Command {
-	var days int = 7
-	var from string
-	var to string
-	var last string
+	var r rangeOptions
 	var by string = "day"
 	var f filterOptions
 	var chart bool
@@ -57,27 +54,9 @@ func newAppCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobra.
 				return usageErr(fmt.Errorf("--by must be 'hour' or 'day', got %q", by))
 			}
 
-			hasRange := from != "" || to != ""
-			hasLast := last != ""
-			if hasRange && hasLast {
-				return usageErr(fmt.Errorf("specify only one of --last or --from/--to"))
-			}
-			if (from != "") != (to != "") {
-				return usageErr(fmt.Errorf("both --from and --to are required together"))
-			}
-
-			now := nowFn()
-			loc := now.Location()
-			var period report.Period
-			if hasRange {
-				period, err = report.DateRangePeriod(from, to, loc)
-			} else if hasLast {
-				period, err = report.LastPeriod(now, last)
-			} else {
-				period, err = report.DaysPeriod(now, days)
-			}
+			period, err := resolveReportPeriod(cmd, nowFn, r, 7)
 			if err != nil {
-				return usageErr(err)
+				return err
 			}
 
 			store, err := openDB(cmd, opts)
@@ -95,10 +74,7 @@ func newAppCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobra.
 		},
 	}
 
-	cmd.Flags().IntVar(&days, "days", 7, "report over the last N days")
-	cmd.Flags().StringVar(&from, "from", "", "start date for custom range (YYYY-MM-DD)")
-	cmd.Flags().StringVar(&to, "to", "", "end date for custom range (YYYY-MM-DD)")
-	cmd.Flags().StringVar(&last, "last", "", "relative lookback duration (e.g. 24h, 7d, 30d)")
+	registerRangeFlags(cmd, &r, 7, false)
 	cmd.Flags().StringVar(&by, "by", "day", "grouping interval ('hour' or 'day')")
 	addFilterFlags(cmd, &f, false)
 	cmd.Flags().BoolVarP(&chart, "chart", "c", false, "include trend bars in table output")

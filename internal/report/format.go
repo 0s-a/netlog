@@ -16,7 +16,6 @@ type FormatOptions struct {
 	RawBytes bool
 	Chart    bool
 	NoHeader bool
-	NoColor  bool
 }
 
 func renderBar(value, max uint64, width int) string {
@@ -70,7 +69,6 @@ func WriteSummaryWithOptions(w io.Writer, rep SummaryReport, format string, opts
 
 	case "csv":
 		cw := csv.NewWriter(w)
-		defer cw.Flush()
 		if !opts.NoHeader {
 			if err := cw.Write([]string{"app", "rx_bytes", "tx_bytes", "total_bytes"}); err != nil {
 				return err
@@ -87,7 +85,8 @@ func WriteSummaryWithOptions(w io.Writer, rep SummaryReport, format string, opts
 				return err
 			}
 		}
-		return nil
+		cw.Flush()
+		return cw.Error()
 
 	case "table":
 		if len(rep.Apps) == 0 {
@@ -95,7 +94,6 @@ func WriteSummaryWithOptions(w io.Writer, rep SummaryReport, format string, opts
 			return err
 		}
 		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-		defer tw.Flush()
 
 		if opts.Chart {
 			if !opts.NoHeader {
@@ -132,7 +130,7 @@ func WriteSummaryWithOptions(w io.Writer, rep SummaryReport, format string, opts
 			); err != nil {
 				return err
 			}
-			return nil
+			return tw.Flush()
 		}
 
 		if !opts.NoHeader {
@@ -157,7 +155,7 @@ func WriteSummaryWithOptions(w io.Writer, rep SummaryReport, format string, opts
 		); err != nil {
 			return err
 		}
-		return nil
+		return tw.Flush()
 
 	default:
 		return fmt.Errorf("invalid format %q: must be table, json, or csv", format)
@@ -181,7 +179,6 @@ func WriteAppWithOptions(w io.Writer, rep AppReport, format string, opts FormatO
 
 	case "csv":
 		cw := csv.NewWriter(w)
-		defer cw.Flush()
 		if !opts.NoHeader {
 			if err := cw.Write([]string{"timestamp", "rx_bytes", "tx_bytes", "total_bytes"}); err != nil {
 				return err
@@ -199,7 +196,8 @@ func WriteAppWithOptions(w io.Writer, rep AppReport, format string, opts FormatO
 				return err
 			}
 		}
-		return nil
+		cw.Flush()
+		return cw.Error()
 
 	case "table":
 		if len(rep.Points) == 0 {
@@ -207,7 +205,6 @@ func WriteAppWithOptions(w io.Writer, rep AppReport, format string, opts FormatO
 			return err
 		}
 		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-		defer tw.Flush()
 
 		var maxPt uint64
 		if opts.Chart {
@@ -262,7 +259,7 @@ func WriteAppWithOptions(w io.Writer, rep AppReport, format string, opts FormatO
 			); err != nil {
 				return err
 			}
-			return nil
+			return tw.Flush()
 		}
 		if _, err := fmt.Fprintf(tw, "TOTAL\t%s\t%s\t%s\n",
 			FormatBytes(rep.Total.RXBytes, opts.RawBytes),
@@ -271,7 +268,7 @@ func WriteAppWithOptions(w io.Writer, rep AppReport, format string, opts FormatO
 		); err != nil {
 			return err
 		}
-		return nil
+		return tw.Flush()
 
 	default:
 		return fmt.Errorf("invalid format %q: must be table, json, or csv", format)

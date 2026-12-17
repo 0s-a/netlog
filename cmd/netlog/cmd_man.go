@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -62,7 +63,13 @@ func generateManPages(cmd *cobra.Command, dir string) (int, error) {
 func writeManPage(cmd *cobra.Command, path string) error {
 	var b strings.Builder
 	title := strings.ToUpper(strings.ReplaceAll(cmd.CommandPath(), " ", "\\-"))
-	date := time.Now().UTC().Format("2006-01-02")
+	now := time.Now().UTC()
+	if sde := os.Getenv("SOURCE_DATE_EPOCH"); sde != "" {
+		if sec, err := strconv.ParseInt(sde, 10, 64); err == nil {
+			now = time.Unix(sec, 0).UTC()
+		}
+	}
+	date := now.Format("2006-01-02")
 
 	fmt.Fprintf(&b, ".TH %q 1 %q %q %q\n", title, date, "netlog "+Version, "User Commands")
 	fmt.Fprintf(&b, ".SH NAME\n%s \\- %s\n", strings.ReplaceAll(cmd.CommandPath(), " ", "\\-"), escapeRoff(cmd.Short))

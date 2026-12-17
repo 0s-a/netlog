@@ -61,6 +61,10 @@ func exitCodeFor(err error) int {
 	if errors.As(err, &ee) {
 		return ee.code
 	}
+	msg := err.Error()
+	if strings.HasPrefix(msg, "unknown command ") || strings.Contains(msg, "arg(s), received ") {
+		return exitUsage
+	}
 	return exitErr
 }
 
@@ -153,20 +157,98 @@ func resolveFormatOptions(out io.Writer, opts *rootOptions, chart bool) report.F
 		RawBytes: opts.RawBytes,
 		Chart:    chart,
 		NoHeader: opts.NoHeader,
-		NoColor:  resolveNoColor(out, opts),
 	}
 }
 
-func openDB(cmd *cobra.Command, opts *rootOptions) (*storage.Store, error) {
+func resolveDBPath(cmd *cobra.Command, opts *rootOptions) (string, error) {
 	if opts.DBPath != "" {
-		return storage.OpenReadOnly(opts.DBPath)
+		return opts.DBPath, nil
 	}
 	cfgPath, explicit := resolveConfigPath(cmd, opts)
 	cfg, err := config.LoadOrDefault(cfgPath, explicit)
 	if err != nil {
-		return nil, usageErr(err)
+		return "", usageErr(err)
 	}
-	return storage.OpenReadOnly(cfg.Storage.DBPath)
+	return cfg.Storage.DBPath, nil
+}
+
+func openDB(cmd *cobra.Command, opts *rootOptions) (*storage.Store, error) {
+	dbPath, err := resolveDBPath(cmd, opts)
+	if err != nil {
+		return nil, err
+	}
+	return storage.OpenReadOnly(dbPath)
+}
+
+type rangeOptions struct {
+	days  int
+	month string
+	from  string
+	to    string
+	last  string
+}
+
+func registerRangeFlags(cmd *cobra.Command, r *rangeOptions, defaultDays int, withMonth bool) {
+	cmd.Flags().IntVar(&r.days, "days", defaultDays, "report over the last N days")
+	if withMonth {
+		cmd.Flags().StringVar(&r.month, "month", "", "report over a specific month (YYYY-MM)")
+	}
+	cmd.Flags().StringVar(&r.from, "from", "", "start date for custom range (YYYY-MM-DD)")
+	cmd.Flags().StringVar(&r.to, "to", "", "end date for custom range (YYYY-MM-DD)")
+	cmd.Flags().StringVar(&r.last, "last", "", "relative lookback duration (e.g. 24h, 7d, 30d)")
+}
+
+func resolveReportPeriod(cmd *cobra.Command, nowFn func() time.Time, r rangeOptions, defaultDays int) (report.Period, error) {
+	hasDays := cmd.Flags().Changed("days")
+	hasMonth := r.month != ""
+	hasRange := r.from != "" || r.to != ""
+	hasLast := r.last != ""
+
+	activeModes := 0
+	if hasDays {
+		activeModes++
+	}
+	if hasMonth {
+		activeModes++
+	}
+	if hasRange {
+		activeModes++
+	}
+	if hasLast {
+		activeModes++
+	}
+	if activeModes > 1 {
+		if r.month != "" || cmd.Flags().Lookup("month") != nil {
+			return report.Period{}, usageErr(fmt.Errorf("specify only one of --days, --month, --last, or --from/--to"))
+		}
+		return report.Period{}, usageErr(fmt.Errorf("specify only one of --days, --last, or --from/--to"))
+	}
+	if (r.from != "") != (r.to != "") {
+		return report.Period{}, usageErr(fmt.Errorf("both --from and --to are required together"))
+	}
+
+	now := nowFn()
+	loc := now.Location()
+	var (
+		period report.Period
+		err    error
+	)
+	switch {
+	case activeModes == 0:
+		period, err = report.DaysPeriod(now, defaultDays)
+	case hasDays:
+		period, err = report.DaysPeriod(now, r.days)
+	case hasMonth:
+		period, err = report.MonthPeriod(r.month, loc)
+	case hasLast:
+		period, err = report.LastPeriod(now, r.last)
+	default:
+		period, err = report.DateRangePeriod(r.from, r.to, loc)
+	}
+	if err != nil {
+		return report.Period{}, usageErr(err)
+	}
+	return period, nil
 }
 
 func addFilterFlags(cmd *cobra.Command, f *filterOptions, withLimitAndSort bool) {

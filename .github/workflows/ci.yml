@@ -28,12 +28,17 @@ jobs:
         run: |
           make vet
           make test
+          CGO_ENABLED=1 go test -race -skip TestQuerySummary365DaysLatencyUnder200ms ./internal/... ./cmd/...
 
-      - name: Build amd64 & arm64 binaries
+      - name: Build amd64 & arm64 binaries and man pages
         run: |
           make build
+          make man
           CGO_ENABLED=0 GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o bin/netlogd-arm64 ./cmd/netlogd
           CGO_ENABLED=0 GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o bin/netlog-arm64 ./cmd/netlog
 
-      - name: Check installer script syntax
-        run: bash -n packaging/install.sh
+      - name: Check packaging script syntax
+        run: |
+          bash -n packaging/install.sh
+          sh -n packaging/scripts/postinstall.sh
+          sh -n packaging/scripts/preremove.sh

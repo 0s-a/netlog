@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"syscall"
@@ -17,6 +18,13 @@ import (
 )
 
 func main() {
+	if err := run(); err != nil {
+		slog.Error("netlogd exited with error", "err", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
 	configPath := flag.String("config", config.DefaultPath, "path to configuration file")
 	socketPath := flag.String("socket", ipc.DefaultSocketPath, "path to Unix domain socket for live/status IPC")
 	flag.Parse()
@@ -30,21 +38,18 @@ func main() {
 
 	cfg, err := config.LoadOrDefault(*configPath, explicit)
 	if err != nil {
-		slog.Error("failed to load configuration", "err", err)
-		os.Exit(1)
+		return err
 	}
 
 	store, err := storage.OpenWrite(cfg.Storage.DBPath)
 	if err != nil {
-		slog.Error("failed to open storage database", "err", err, "path", cfg.Storage.DBPath)
-		os.Exit(1)
+		return err
 	}
 	defer store.Close()
 
 	coll, err := collector.New(cfg)
 	if err != nil {
-		slog.Error("failed to initialize collector", "err", err)
-		os.Exit(1)
+		return err
 	}
 	defer coll.Close()
 
@@ -71,8 +76,21 @@ func main() {
 		}()
 	}
 
-	if err := d.Run(ctx); err != nil {
-		logger.Error("daemon terminated with error", "err", err)
-		os.Exit(1)
+	sdNotify("READY=1")
+	defer sdNotify("STOPPING=1")
+
+	return d.Run(ctx)
+}
+
+func sdNotify(state string) {
+	sock := os.Getenv("NOTIFY_SOCKET")
+	if sock == "" {
+		return
 	}
+	conn, err := net.DialUnix("unixgram", nil, &net.UnixAddr{Name: sock, Net: "unixgram"})
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	_, _ = conn.Write([]byte(state))
 }

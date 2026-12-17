@@ -21,8 +21,13 @@ func (s *Store) PruneOlderThan(ctx context.Context, cutoff time.Time) (int64, er
 		return 0, fmt.Errorf("prune rows affected: %w", err)
 	}
 
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM traffic_daily WHERE day_ts < ?`, cutoffDayTS); err != nil {
+	resDaily, err := s.db.ExecContext(ctx, `DELETE FROM traffic_daily WHERE day_ts < ?`, cutoffDayTS)
+	if err != nil {
 		return n, fmt.Errorf("prune daily records older than %d: %w", cutoffDayTS, err)
 	}
-	return n, nil
+	nDaily, err := resDaily.RowsAffected()
+	if err != nil {
+		return n, fmt.Errorf("prune daily rows affected: %w", err)
+	}
+	return n + nDaily, nil
 }

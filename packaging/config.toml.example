@@ -13,7 +13,14 @@ ignore_loopback = true
 ignore_lan_ipv4 = true
 # Ignore IPv6 ULA (fc00::/7) and Link-Local (fe80::/10)
 ignore_lan_ipv6 = true
+# Track LAN traffic separately instead of ignoring it
+track_lan = false
 
 [filtering]
 # Process/application names to exclude from tracking
 excluded_apps = []
+# Group multi-process apps (browsers, Electron) under a single app name
+group_apps = true
+# Optional custom overrides: "pattern*" = "group" or "" to disable a default rule
+# [filtering.app_groups]
+# "my-worker*" = "my-app"

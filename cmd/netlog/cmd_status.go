@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/husam/netlog/internal/config"
 	"github.com/husam/netlog/internal/ipc"
 	"github.com/spf13/cobra"
 )
@@ -41,14 +40,9 @@ func newStatusCmd(out io.Writer, opts *rootOptions) *cobra.Command {
 				return usageErr(fmt.Errorf("--format csv is not supported for status"))
 			}
 
-			dbPath := opts.DBPath
-			if dbPath == "" {
-				cfgPath, explicit := resolveConfigPath(cmd, opts)
-				cfg, err := config.LoadOrDefault(cfgPath, explicit)
-				if err != nil {
-					return usageErr(err)
-				}
-				dbPath = cfg.Storage.DBPath
+			dbPath, err := resolveDBPath(cmd, opts)
+			if err != nil {
+				return err
 			}
 
 			_, btfErr := os.Stat("/sys/kernel/btf/vmlinux")

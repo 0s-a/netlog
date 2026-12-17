@@ -23,7 +23,7 @@ func newCompletionCmd(out io.Writer) *cobra.Command {
 			case "fish":
 				return root.GenFishCompletion(out, true)
 			default:
-				return fmt.Errorf("unsupported shell %q (expected bash, zsh, or fish)", args[0])
+				return usageErr(fmt.Errorf("unsupported shell %q (expected bash, zsh, or fish)", args[0]))
 			}
 		},
 	}

@@ -46,7 +46,7 @@ jobs:
           done
 
       - name: Install nfpm
-        run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
+        run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.41.2
 
       - name: Build .deb and .rpm packages
         env:

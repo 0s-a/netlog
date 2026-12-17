@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
@@ -82,6 +83,7 @@ func TestEBPFLoadAttachAndLoopbackFiltering(t *testing.T) {
 	}
 
 	runTCPExchange(t, 4096)
+	runUDPExchange(t, 1024)
 	rx, tx, _ := sumStatsForTGID(t, objs.TrafficStats, tgid)
 	if rx != 0 || tx != 0 {
 		t.Fatalf("expected 0 loopback bytes when ignore_loopback=1, got rx=%d tx=%d", rx, tx)
@@ -110,8 +112,8 @@ func TestEBPFLoadAttachAndLoopbackFiltering(t *testing.T) {
 	runUDPExchange(t, 1024)
 
 	rx2, tx2, ifindices := sumStatsForTGID(t, objs2.TrafficStats, tgid)
-	if rx2 < 4096 || tx2 < 4096 {
-		t.Fatalf("expected >=4096 rx & tx bytes for TCP+UDP loopback, got rx=%d tx=%d", rx2, tx2)
+	if rx2 < 4096+1024 || tx2 < 4096+1024 {
+		t.Fatalf("expected >=5120 rx & tx bytes for TCP+UDP loopback, got rx=%d tx=%d", rx2, tx2)
 	}
 	t.Logf("observed TGID=%d rx=%d tx=%d ifindices=%v", tgid, rx2, tx2, ifindices)
 }
@@ -170,6 +172,7 @@ func runUDPExchange(t *testing.T, size int) {
 		t.Fatal(err)
 	}
 	buf := make([]byte, size+64)
+	_ = pc.SetReadDeadline(time.Now().Add(2 * time.Second))
 	if _, _, err := pc.ReadFrom(buf); err != nil {
 		t.Fatal(err)
 	}

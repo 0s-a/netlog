@@ -17,6 +17,8 @@ import (
 // DefaultSocketPath is the standard Unix domain socket path for netlogd.
 const DefaultSocketPath = "/run/netlog/netlogd.sock"
 
+const maxLiveClients = 32
+
 // StatusResponse reports daemon health, uptime, and eBPF diagnostics.
 type StatusResponse struct {
 	Running      bool       `json:"running"`
@@ -110,7 +112,9 @@ func (s *Server) Serve() error {
 // Shutdown gracefully stops the UDS HTTP server and removes the socket file.
 func (s *Server) Shutdown(ctx context.Context) error {
 	err := s.httpSrv.Shutdown(ctx)
-	_ = os.Remove(s.sockPath)
+	if rmErr := os.Remove(s.sockPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) && err == nil {
+		err = rmErr
+	}
 	return err
 }
 
@@ -142,7 +146,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	resp.Running = true
 	resp.LiveClients = s.ClientCount()
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(resp)
+	if err := json.NewEncoder(w).Encode(resp); err != nil {
+		http.Error(w, "encode status response", http.StatusInternalServerError)
+	}
 }
 
 func (s *Server) handleLive(w http.ResponseWriter, r *http.Request) {
@@ -154,22 +160,24 @@ func (s *Server) handleLive(w http.ResponseWriter, r *http.Request) {
 
 	ch := make(chan LiveTick, 8)
 	s.mu.Lock()
-	s.clients[ch] = struct{}{}
-	count := len(s.clients)
-	s.mu.Unlock()
-
-	if s.onClients != nil {
-		s.onClients(count)
+	if len(s.clients) >= maxLiveClients {
+		s.mu.Unlock()
+		http.Error(w, "too many live subscribers", http.StatusServiceUnavailable)
+		return
 	}
+	s.clients[ch] = struct{}{}
+	if s.onClients != nil {
+		s.onClients(len(s.clients))
+	}
+	s.mu.Unlock()
 
 	defer func() {
 		s.mu.Lock()
 		delete(s.clients, ch)
-		rem := len(s.clients)
-		s.mu.Unlock()
 		if s.onClients != nil {
-			s.onClients(rem)
+			s.onClients(len(s.clients))
 		}
+		s.mu.Unlock()
 	}()
 
 	w.Header().Set("Content-Type", "application/x-ndjson")

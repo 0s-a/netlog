@@ -43,22 +43,30 @@ type Collector struct {
 	ifaceRes  *IfaceResolver
 	excluded  map[string]struct{}
 	flushMu   sync.Mutex
+	closed    bool
+	closeOnce sync.Once
+	closeErr  error
 	numCPUs   int
 	batchKeys []bpf.NetlogTrafficKeyT
 	batchVals []bpf.NetlogTrafficValT
 }
 
+type ifaceCacheEntry struct {
+	name      string
+	expiresAt time.Time
+}
+
 // IfaceResolver caches kernel interface index to name mappings.
 type IfaceResolver struct {
 	mu     sync.Mutex
-	cache  map[uint32]string
+	cache  map[uint32]ifaceCacheEntry
 	lookup func(int) (*net.Interface, error)
 }
 
 // NewIfaceResolver creates an IfaceResolver backed by net.InterfaceByIndex.
 func NewIfaceResolver() *IfaceResolver {
 	return &IfaceResolver{
-		cache:  make(map[uint32]string, 16),
+		cache:  make(map[uint32]ifaceCacheEntry, 16),
 		lookup: net.InterfaceByIndex,
 	}
 }
@@ -68,23 +76,26 @@ func (r *IfaceResolver) Resolve(ifindex uint32) string {
 	if r == nil || ifindex == 0 {
 		return "unknown"
 	}
+	now := time.Now()
 	r.mu.Lock()
-	if name, ok := r.cache[ifindex]; ok {
+	if entry, ok := r.cache[ifindex]; ok && now.Before(entry.expiresAt) {
 		r.mu.Unlock()
-		return name
+		return entry.name
 	}
 	r.mu.Unlock()
 
 	name := "unknown"
+	ttl := 15 * time.Second
 	if iface, err := r.lookup(int(ifindex)); err == nil && iface != nil && iface.Name != "" {
 		name = iface.Name
+		ttl = 5 * time.Minute
 	}
 
 	r.mu.Lock()
 	if len(r.cache) >= 256 {
 		clear(r.cache)
 	}
-	r.cache[ifindex] = name
+	r.cache[ifindex] = ifaceCacheEntry{name: name, expiresAt: now.Add(ttl)}
 	r.mu.Unlock()
 	return name
 }
@@ -113,7 +124,11 @@ func New(cfg config.Config) (*Collector, error) {
 		bpf.NetlogVarTrackLan:       boolToU8(cfg.Network.TrackLAN),
 	}
 	for name, val := range vars {
-		if err := spec.Variables[name].Set(val); err != nil {
+		v, ok := spec.Variables[name]
+		if !ok || v == nil {
+			return nil, fmt.Errorf("missing eBPF variable %s", name)
+		}
+		if err := v.Set(val); err != nil {
 			return nil, fmt.Errorf("set eBPF variable %s: %w", name, err)
 		}
 	}
@@ -178,6 +193,9 @@ func New(cfg config.Config) (*Collector, error) {
 func (c *Collector) Flush(now time.Time) ([]storage.TrafficRecord, error) {
 	c.flushMu.Lock()
 	defer c.flushMu.Unlock()
+	if c.closed {
+		return nil, errors.New("collector is closed")
+	}
 
 	var entries []RawEntry
 	var cursor ebpf.MapBatchCursor
@@ -206,7 +224,8 @@ func (c *Collector) Flush(now time.Time) ([]storage.TrafficRecord, error) {
 			if errors.Is(err, ebpf.ErrKeyNotExist) {
 				break
 			}
-			return nil, fmt.Errorf("batch lookup and delete traffic_stats: %w", err)
+			partial := AggregateEntriesWithIface(entries, now, c.resolver, c.ifaceRes, c.excluded)
+			return partial, fmt.Errorf("batch lookup and delete traffic_stats: %w", err)
 		}
 	}
 
@@ -215,6 +234,11 @@ func (c *Collector) Flush(now time.Time) ([]storage.TrafficRecord, error) {
 
 // DiagStats reads and sums the in-kernel diagnostic counters across all CPUs.
 func (c *Collector) DiagStats() (DiagStats, error) {
+	c.flushMu.Lock()
+	defer c.flushMu.Unlock()
+	if c.closed {
+		return DiagStats{}, errors.New("collector is closed")
+	}
 	var key uint32
 	var perCPU []bpf.NetlogDiagStatsT
 	if err := c.objs.DiagStats.Lookup(&key, &perCPU); err != nil {
@@ -229,16 +253,22 @@ func (c *Collector) DiagStats() (DiagStats, error) {
 
 // Close detaches all eBPF links and releases kernel resources.
 func (c *Collector) Close() error {
-	var errs []error
-	for _, l := range c.links {
-		if err := l.Close(); err != nil {
+	c.closeOnce.Do(func() {
+		c.flushMu.Lock()
+		defer c.flushMu.Unlock()
+		c.closed = true
+		var errs []error
+		for _, l := range c.links {
+			if err := l.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if err := c.objs.Close(); err != nil {
 			errs = append(errs, err)
 		}
-	}
-	if err := c.objs.Close(); err != nil {
-		errs = append(errs, err)
-	}
-	return errors.Join(errs...)
+		c.closeErr = errors.Join(errs...)
+	})
+	return c.closeErr
 }
 
 // AggregateEntries resolves process names, filters excluded apps, and sums bytes per app for hour(now).
@@ -276,7 +306,15 @@ func AggregateEntriesWithIface(
 		if e.RXBytes == 0 && e.TXBytes == 0 {
 			continue
 		}
-		app := resolver.Resolve(e.Tgid, e.Comm)
+		var app string
+		if resolver != nil {
+			app = resolver.Resolve(e.Tgid, e.Comm)
+		} else {
+			app = strings.TrimRight(e.Comm, "\x00 ")
+			if app == "" {
+				app = fmt.Sprintf("pid-%d", e.Tgid)
+			}
+		}
 		if _, skip := excluded[app]; skip {
 			continue
 		}
