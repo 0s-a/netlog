@@ -26,20 +26,29 @@ jobs:
       - name: Generate eBPF Go bindings (amd64 + arm64)
         run: make generate
 
+      - name: Vet and test
+        run: |
+          make vet
+          make test
+
       - name: Build release binaries
         env:
           VERSION: ${{ github.ref_name }}
         run: |
+          make man
           mkdir -p dist
           for arch in amd64 arm64; do
-            mkdir -p "dist/netlog-${VERSION}-linux-${arch}/packaging"
+            mkdir -p "dist/netlog-${VERSION}-linux-${arch}/packaging" "dist/netlog-${VERSION}-linux-${arch}/docs/en" "dist/netlog-${VERSION}-linux-${arch}/docs/ar" "dist/netlog-${VERSION}-linux-${arch}/man"
             CGO_ENABLED=0 GOARCH="${arch}" go build -trimpath \
               -ldflags="-s -w -X main.Version=${VERSION}" \
               -o "dist/netlog-${VERSION}-linux-${arch}/netlog" ./cmd/netlog
             CGO_ENABLED=0 GOARCH="${arch}" go build -trimpath \
               -ldflags="-s -w" \
               -o "dist/netlog-${VERSION}-linux-${arch}/netlogd" ./cmd/netlogd
-            cp README.md LICENSE "dist/netlog-${VERSION}-linux-${arch}/"
+            cp README.md README.ar.md LICENSE "dist/netlog-${VERSION}-linux-${arch}/"
+            cp docs/en/netlog-user-guide.pdf "dist/netlog-${VERSION}-linux-${arch}/docs/en/"
+            cp docs/ar/netlog-user-guide.pdf "dist/netlog-${VERSION}-linux-${arch}/docs/ar/"
+            cp man/*.1 "dist/netlog-${VERSION}-linux-${arch}/man/"
             cp packaging/config.toml.example packaging/netlogd.service packaging/netlog.sysusers packaging/netlog.tmpfiles packaging/install.sh \
               "dist/netlog-${VERSION}-linux-${arch}/packaging/"
             tar -C dist -czf "dist/netlog-${VERSION}-linux-${arch}.tar.gz" "netlog-${VERSION}-linux-${arch}"
