@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"io"
 	"strings"
 	"time"
@@ -11,17 +10,23 @@ import (
 )
 
 func newAppCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobra.Command {
-	var r rangeOptions
-	var by string = "day"
+	var t timeOptions
 	var f filterOptions
+	var by string
 	var chart bool
 
 	cmd := &cobra.Command{
-		Use:   "app <name>",
-		Short: "Report detailed hourly or daily usage for a specific application",
-		Args:  cobra.ExactArgs(1),
+		Use:     "app <name> [when]",
+		Aliases: []string{"a"},
+		Short:   "Detailed usage timeline for a single application (default: today)",
+		Example: `  netlog a firefox -b           # Firefox usage since boot
+  netlog a firefox 2w --by d    # Daily Firefox usage for last 2 weeks`,
+		Args: cobra.RangeArgs(1, 2),
 		ValidArgsFunction: func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-			if len(args) > 0 {
+			if len(args) == 1 {
+				return completeTimeSpecs(cmd, nil, toComplete)
+			}
+			if len(args) > 1 {
 				return nil, cobra.ShellCompDirectiveNoFileComp
 			}
 			store, err := openDB(cmd, opts)
@@ -44,21 +49,19 @@ func newAppCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobra.
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			appName := args[0]
+			whenArg := ""
+			if len(args) == 2 {
+				whenArg = args[1]
+			}
 
 			format, err := resolveFormat(cmd, opts)
 			if err != nil {
 				return err
 			}
 
-			switch by {
-			case "hour", "day", "week", "month":
-			default:
-				return usageErr(fmt.Errorf("--by must be 'hour', 'day', 'week', or 'month', got %q", by))
-			}
-
-			period, err := resolveReportPeriod(cmd, nowFn, r, 7)
+			groupBy, err := report.ParseGroupBy(by)
 			if err != nil {
-				return err
+				return usageErr(err)
 			}
 
 			store, err := openDB(cmd, opts)
@@ -67,15 +70,12 @@ func newAppCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobra.
 			}
 			defer store.Close()
 
-			var sessionID *int64
-			if cmd.Flags().Changed("boot") {
-				sessionID, period, err = resolveSessionByOffset(cmd, nowFn(), store, r.boot)
-				if err != nil {
-					return err
-				}
+			period, sessionID, err := resolveTimeArgs(cmd, nowFn, store, t, whenArg)
+			if err != nil {
+				return err
 			}
 
-			appRep, err := report.QueryAppWithOptions(cmd.Context(), store.DB(), appName, period, by, report.QueryOptions{
+			appRep, err := report.QueryAppWithOptions(cmd.Context(), store.DB(), appName, period, groupBy, report.QueryOptions{
 				Iface:     f.Iface,
 				Scope:     f.Scope,
 				Proto:     f.Proto,
@@ -89,11 +89,11 @@ func newAppCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobra.
 		},
 	}
 
-	registerRangeFlags(cmd, &r, 7, false)
-	cmd.Flags().StringVar(&by, "by", "day", "grouping interval ('hour', 'day', 'week', or 'month')")
-	addFilterFlags(cmd, &f, false)
+	registerTimeFlags(cmd, &t)
+	cmd.Flags().StringVar(&by, "by", "day", "grouping interval (h/hour, d/day, w/week, m/month)")
+	registerFilterFlags(cmd, &f, false)
 	cmd.Flags().BoolVarP(&chart, "chart", "c", false, "include trend bars in table output")
-	_ = cmd.RegisterFlagCompletionFunc("by", completeFixedValues("hour", "day", "week", "month"))
+	_ = cmd.RegisterFlagCompletionFunc("by", completeFixedValues("h", "d", "w", "m"))
 
 	return cmd
 }

@@ -336,3 +336,38 @@ func TestTimeUnitsAndNamedPeriods(t *testing.T) {
 		t.Fatalf("QueryAppWithFilters week: got %+v, err=%v", appWeek, err)
 	}
 }
+
+func TestResolveTimeSpecAndGroupBy(t *testing.T) {
+	loc := time.UTC
+	now := time.Date(2026, 12, 17, 14, 30, 0, 0, loc)
+	boot := now.Add(-3 * time.Hour)
+
+	for _, pair := range [][2]string{
+		{"h", "hour"}, {"HOUR", "hour"},
+		{"d", "day"}, {"day", "day"},
+		{"w", "week"}, {"week", "week"},
+		{"m", "month"}, {"month", "month"},
+	} {
+		got, err := ParseGroupBy(pair[0])
+		if err != nil || got != pair[1] {
+			t.Fatalf("ParseGroupBy(%q) = %q, %v; want %q", pair[0], got, err, pair[1])
+		}
+	}
+	if _, err := ParseGroupBy("invalid"); err == nil {
+		t.Fatal("expected error for invalid ParseGroupBy")
+	}
+
+	for _, spec := range []string{"hour", "today", "yesterday", "week", "month", "year", "all", "24h", "7d", "2w", "1mo", "1y", "2026-12-17", "2026-12-17 14", "2026-W51", "2026-12"} {
+		if _, isBoot, err := ResolveTimeSpec(spec, now, boot); err != nil || isBoot {
+			t.Fatalf("ResolveTimeSpec(%q) failed: isBoot=%v err=%v", spec, isBoot, err)
+		}
+	}
+	for _, bootSpec := range []string{"boot", "session"} {
+		if _, isBoot, err := ResolveTimeSpec(bootSpec, now, boot); err != nil || !isBoot {
+			t.Fatalf("ResolveTimeSpec(%q) expected isBoot=true: isBoot=%v err=%v", bootSpec, isBoot, err)
+		}
+	}
+	if _, _, err := ResolveTimeSpec("30m", now, boot); err == nil || !strings.Contains(err.Error(), "minimum granularity") {
+		t.Fatalf("expected minimum granularity error for 30m, got %v", err)
+	}
+}

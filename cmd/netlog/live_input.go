@@ -7,6 +7,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const (
+	keyUp   byte = 0x80
+	keyDown byte = 0x81
+)
+
 func enableRawMode(fd int) (func(), error) {
 	orig, err := unix.IoctlGetTermios(fd, unix.TCGETS)
 	if err != nil {
@@ -48,8 +53,13 @@ func readKeysLoopFD(ctx context.Context, fd int, onKey func(byte)) {
 		if fds[0].Revents&unix.POLLIN != 0 {
 			nr, rerr := unix.Read(fd, buf[:])
 			if nr > 0 {
-				if buf[0] == 0x1b && consumeEscapeSequence(fd) {
-					continue
+				if buf[0] == 0x1b {
+					if key, isSeq := consumeEscapeSequence(fd); isSeq {
+						if key != 0 {
+							onKey(key)
+						}
+						continue
+					}
 				}
 				onKey(buf[0])
 				continue
@@ -65,16 +75,24 @@ func readKeysLoopFD(ctx context.Context, fd int, onKey func(byte)) {
 	}
 }
 
-// consumeEscapeSequence checks if an ESC (0x1b) byte is the prefix of a multi-byte
-// terminal escape sequence (e.g. arrow keys \x1b[A). If so, it drains the sequence
-// and returns true; otherwise returns false so standalone Esc still acts as quit.
-func consumeEscapeSequence(fd int) bool {
+// consumeEscapeSequence reads an escape sequence following ESC (0x1b).
+// It translates Up/Down arrows to keyUp/keyDown, ignores other sequences,
+// and returns (_, false) for a standalone Esc keypress.
+func consumeEscapeSequence(fd int) (byte, bool) {
 	fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
 	n, err := unix.Poll(fds, 20)
 	if err != nil || n == 0 || fds[0].Revents&unix.POLLIN == 0 {
-		return false
+		return 0, false
 	}
 	var seq [16]byte
-	_, _ = unix.Read(fd, seq[:])
-	return true
+	nr, _ := unix.Read(fd, seq[:])
+	if nr >= 2 && (seq[0] == '[' || seq[0] == 'O') {
+		switch seq[1] {
+		case 'A':
+			return keyUp, true
+		case 'B':
+			return keyDown, true
+		}
+	}
+	return 0, true
 }

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/husam/netlog/internal/ipc"
+	"github.com/husam/netlog/internal/report"
 	"github.com/spf13/cobra"
 )
 
@@ -19,11 +20,15 @@ func newLiveCmd(out io.Writer, opts *rootOptions) *cobra.Command {
 	var f filterOptions
 	var interval time.Duration
 	var stream bool
+	var bootMode bool
 
 	cmd := &cobra.Command{
 		Use:     "top",
-		Aliases: []string{"live"},
-		Short:   "Show live per-application network throughput from netlogd",
+		Aliases: []string{"t", "live"},
+		Short:   "Interactive live per-application network bandwidth monitor",
+		Example: `  netlog t                      # Live interactive monitor
+  netlog t -b -i wlan0          # Live monitor with boot totals on wlan0
+  netlog t -r 2s -p tcp         # Refresh every 2s, TCP only`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			format, err := resolveFormat(cmd, opts)
 			if err != nil {
@@ -66,6 +71,24 @@ func newLiveCmd(out io.Writer, opts *rootOptions) *cobra.Command {
 			state.noHeader = opts.NoHeader
 			state.useColor = useColor
 			state.interval = interval
+			state.bootMode = bootMode
+			loadBootBaselineForLive(cmd, opts, f, state)
+
+			if !effectiveStream && format != "json" && tty {
+				winchCh := make(chan os.Signal, 1)
+				signal.Notify(winchCh, syscall.SIGWINCH)
+				defer signal.Stop(winchCh)
+				go func() {
+					for {
+						select {
+						case <-ctx.Done():
+							return
+						case <-winchCh:
+							state.Redraw(out)
+						}
+					}
+				}()
+			}
 
 			if !effectiveStream && format != "json" && tty && stdinTTY {
 				stdinFD := int(os.Stdin.Fd())
@@ -133,8 +156,36 @@ func newLiveCmd(out io.Writer, opts *rootOptions) *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&sockPath, "socket", ipc.DefaultSocketPath, "path to netlogd Unix domain socket")
-	cmd.Flags().DurationVar(&interval, "interval", time.Second, "display refresh interval (e.g. 1s, 2s, 5s)")
+	cmd.Flags().DurationVarP(&interval, "interval", "r", time.Second, "display refresh interval (e.g. 1s, 2s, 5s)")
 	cmd.Flags().BoolVar(&stream, "stream", false, "append output lines instead of refreshing the terminal screen")
-	addFilterFlags(cmd, &f, true)
+	cmd.Flags().BoolVarP(&bootMode, "boot", "b", false, "show cumulative boot session totals instead of live-only session")
+	registerFilterFlags(cmd, &f, true)
 	return cmd
+}
+
+func loadBootBaselineForLive(cmd *cobra.Command, opts *rootOptions, f filterOptions, state *liveSession) {
+	store, err := openDB(cmd, opts)
+	if err != nil {
+		return
+	}
+	defer store.Close()
+
+	sid, period, err := resolveSessionByOffset(cmd, time.Now(), store, "0")
+	if err != nil {
+		return
+	}
+	summary, err := report.QuerySummaryWithOptions(cmd.Context(), store.DB(), period, report.QueryOptions{
+		Iface:     f.Iface,
+		Scope:     f.Scope,
+		Proto:     f.Proto,
+		SessionID: sid,
+	})
+	if err != nil {
+		return
+	}
+	byApp := make(map[string]sessionAppTotals, len(summary.Apps))
+	for _, a := range summary.Apps {
+		byApp[a.App] = sessionAppTotals{rx: a.RXBytes, tx: a.TXBytes}
+	}
+	state.SetBootBaseline(byApp, summary.Total.RXBytes, summary.Total.TXBytes)
 }

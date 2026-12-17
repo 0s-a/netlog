@@ -12,6 +12,7 @@ import (
 
 type AppUsage struct {
 	App        string `json:"app"`
+	Proto      string `json:"proto,omitempty"`
 	RXBytes    uint64 `json:"rx_bytes"`
 	TXBytes    uint64 `json:"tx_bytes"`
 	TotalBytes uint64 `json:"total_bytes"`
@@ -108,11 +109,58 @@ func MonthPeriod(ym string, loc *time.Location) (Period, error) {
 	return Period{From: from, To: to}, nil
 }
 
-func parseFlexibleTime(s string, now time.Time, isEnd bool) (time.Time, bool, error) {
+// ParseGroupBy normalizes short or long timeline grouping intervals (h/hour, d/day, w/week, m/month).
+func ParseGroupBy(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return "", nil
+	case "h", "hour":
+		return "hour", nil
+	case "d", "day":
+		return "day", nil
+	case "w", "week":
+		return "week", nil
+	case "m", "month":
+		return "month", nil
+	default:
+		return "", fmt.Errorf("invalid --by %q: must be h/hour, d/day, w/week, or m/month", raw)
+	}
+}
+
+func isoWeekPeriod(expr string, loc *time.Location) (Period, bool, error) {
+	up := strings.ToUpper(strings.TrimSpace(expr))
+	idx := strings.Index(up, "-W")
+	if idx != 4 || len(up) < 7 || len(up) > 8 {
+		return Period{}, false, nil
+	}
+	yr, err1 := strconv.Atoi(up[:4])
+	wk, err2 := strconv.Atoi(up[6:])
+	if err1 != nil || err2 != nil || wk < 1 || wk > 53 {
+		return Period{}, true, fmt.Errorf("invalid ISO week %q (expected YYYY-Www)", expr)
+	}
+	// Jan 4 is always in ISO week 1.
+	jan4 := time.Date(yr, 1, 4, 0, 0, 0, 0, loc)
+	week1Mon := startOfWeek(jan4)
+	from := week1Mon.AddDate(0, 0, (wk-1)*7)
+	_, actualWk := from.ISOWeek()
+	if actualWk != wk {
+		return Period{}, true, fmt.Errorf("ISO week %q does not exist in year %d", expr, yr)
+	}
+	to := from.AddDate(0, 0, 7).Add(-time.Second)
+	return Period{From: from, To: to}, true, nil
+}
+
+func parseFlexibleTimeWithBoot(s string, now time.Time, bootTime time.Time, isEnd bool) (time.Time, bool, error) {
 	s = strings.TrimSpace(s)
 	loc := now.Location()
 	switch strings.ToLower(s) {
-	case "today":
+	case "hour":
+		h := now.Truncate(time.Hour)
+		if isEnd {
+			return h.Add(time.Hour - time.Second), false, nil
+		}
+		return h, false, nil
+	case "day", "today":
 		if isEnd {
 			return endOfDay(now), false, nil
 		}
@@ -123,6 +171,55 @@ func parseFlexibleTime(s string, now time.Time, isEnd bool) (time.Time, bool, er
 			return endOfDay(y), false, nil
 		}
 		return startOfDay(y), false, nil
+	case "week":
+		w := startOfWeek(now)
+		if isEnd {
+			return w.AddDate(0, 0, 7).Add(-time.Second), false, nil
+		}
+		return w, false, nil
+	case "month":
+		m := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, loc)
+		if isEnd {
+			return m.AddDate(0, 1, 0).Add(-time.Second), false, nil
+		}
+		return m, false, nil
+	case "year":
+		y := time.Date(now.Year(), 1, 1, 0, 0, 0, 0, loc)
+		if isEnd {
+			return time.Date(now.Year(), 12, 31, 23, 59, 59, 0, loc), false, nil
+		}
+		return y, false, nil
+	case "boot", "session":
+		if bootTime.IsZero() {
+			return time.Time{}, false, fmt.Errorf("boot time is unavailable")
+		}
+		if isEnd {
+			return now, false, nil
+		}
+		return bootTime, false, nil
+	}
+	if wp, ok, err := isoWeekPeriod(s, loc); ok {
+		if err != nil {
+			return time.Time{}, false, err
+		}
+		if isEnd {
+			return wp.To, false, nil
+		}
+		return wp.From, false, nil
+	}
+	if mp, err := MonthPeriod(s, loc); err == nil {
+		if isEnd {
+			return mp.To, false, nil
+		}
+		return mp.From, false, nil
+	}
+	for _, layout := range []string{"2006-01-02T15", "2006-01-02 15"} {
+		if t, err := time.ParseInLocation(layout, s, loc); err == nil {
+			if isEnd {
+				return t.Add(time.Hour - time.Second), true, nil
+			}
+			return t, true, nil
+		}
 	}
 	for _, layout := range []string{time.RFC3339, "2006-01-02T15:04:05", "2006-01-02 15:04:05", "2006-01-02T15:04", "2006-01-02 15:04"} {
 		if t, err := time.ParseInLocation(layout, s, loc); err == nil {
@@ -135,7 +232,7 @@ func parseFlexibleTime(s string, now time.Time, isEnd bool) (time.Time, bool, er
 		}
 		return startOfDay(d), false, nil
 	}
-	return time.Time{}, false, fmt.Errorf("invalid date/time %q (expected YYYY-MM-DD, YYYY-MM-DD HH:MM, RFC3339, today, or yesterday)", s)
+	return time.Time{}, false, fmt.Errorf("invalid date/time %q (expected YYYY-MM-DD, YYYY-MM, YYYY-Www, YYYY-MM-DD HH, today, week, month, year, or boot)", s)
 }
 
 func DateRangePeriod(fromStr, toStr string, loc *time.Location) (Period, error) {
@@ -144,17 +241,21 @@ func DateRangePeriod(fromStr, toStr string, loc *time.Location) (Period, error) 
 
 // FlexibleRangePeriod parses --from and optional --to into a Period.
 // When toStr is empty, To defaults to now.
-func FlexibleRangePeriod(fromStr, toStr string, now time.Time) (Period, error) {
+func FlexibleRangePeriod(fromStr, toStr string, now time.Time, bootTime ...time.Time) (Period, error) {
 	if strings.TrimSpace(fromStr) == "" {
 		return Period{}, fmt.Errorf("from date cannot be empty")
 	}
-	from, _, err := parseFlexibleTime(fromStr, now, false)
+	var bt time.Time
+	if len(bootTime) > 0 {
+		bt = bootTime[0]
+	}
+	from, _, err := parseFlexibleTimeWithBoot(fromStr, now, bt, false)
 	if err != nil {
 		return Period{}, fmt.Errorf("invalid from: %w", err)
 	}
 	to := now
 	if strings.TrimSpace(toStr) != "" {
-		to, _, err = parseFlexibleTime(toStr, now, true)
+		to, _, err = parseFlexibleTimeWithBoot(toStr, now, bt, true)
 		if err != nil {
 			return Period{}, fmt.Errorf("invalid to: %w", err)
 		}
@@ -163,6 +264,49 @@ func FlexibleRangePeriod(fromStr, toStr string, now time.Time) (Period, error) {
 		return Period{}, fmt.Errorf("to time %s cannot be before from time %s", to.Format(time.RFC3339), from.Format(time.RFC3339))
 	}
 	return Period{From: from, To: to}, nil
+}
+
+// ResolveTimeSpec resolves any single positional [when] specification into a Period:
+// relative durations (6h, 24h, 7d, 2w, 1mo, 1y), named periods (hour, today, yesterday,
+// week, last-week, month, last-month, year, all, boot, session), or calendar units
+// (YYYY-MM-DD, YYYY-MM-DD HH, YYYY-Www, YYYY-MM).
+func ResolveTimeSpec(spec string, now time.Time, bootTime time.Time) (Period, bool, error) {
+	s := strings.TrimSpace(spec)
+	if s == "" {
+		return TodayPeriod(now), false, nil
+	}
+	lower := strings.ToLower(s)
+	if lower == "boot" || lower == "session" {
+		p, err := NamedPeriod(now, "boot", bootTime)
+		return p, true, err
+	}
+	if lower == "hour" {
+		h := now.Truncate(time.Hour)
+		return Period{From: h, To: now}, false, nil
+	}
+	if p, err := NamedPeriod(now, lower, bootTime); err == nil {
+		return p, false, nil
+	}
+	if wp, ok, err := isoWeekPeriod(s, now.Location()); ok {
+		return wp, false, err
+	}
+	if mp, err := MonthPeriod(s, now.Location()); err == nil {
+		return mp, false, nil
+	}
+	for _, layout := range []string{"2006-01-02T15", "2006-01-02 15"} {
+		if t, err := time.ParseInLocation(layout, s, now.Location()); err == nil {
+			return Period{From: t, To: t.Add(time.Hour - time.Second)}, false, nil
+		}
+	}
+	if d, err := time.ParseInLocation("2006-01-02", s, now.Location()); err == nil {
+		return Period{From: startOfDay(d), To: endOfDay(d)}, false, nil
+	}
+	if p, err := LastPeriod(now, s); err == nil {
+		return p, false, nil
+	} else if strings.Contains(err.Error(), "minimum granularity") {
+		return Period{}, false, err
+	}
+	return Period{}, false, fmt.Errorf("invalid time spec %q (expected e.g. today, 7d, 2w, month, 2026-W51, 2026-12, 2026-12-17, or boot)", spec)
 }
 
 // NamedPeriod resolves human-friendly period names: today, yesterday, week/this-week,
@@ -281,6 +425,35 @@ func resolveProtoFilter(proto string) (string, []any, error) {
 		return " AND proto = ?", []any{"udp"}, nil
 	default:
 		return "", nil, fmt.Errorf("invalid proto %q: must be 'tcp', 'udp', or 'all'", proto)
+	}
+}
+
+func normalizeProtoList(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	var hasTCP, hasUDP, hasUnknown bool
+	for _, part := range strings.Split(raw, ",") {
+		switch strings.ToLower(strings.TrimSpace(part)) {
+		case "tcp":
+			hasTCP = true
+		case "udp":
+			hasUDP = true
+		case "unknown":
+			hasUnknown = true
+		}
+	}
+	switch {
+	case hasTCP && hasUDP:
+		return "tcp/udp"
+	case hasTCP:
+		return "tcp"
+	case hasUDP:
+		return "udp"
+	case hasUnknown:
+		return "unknown"
+	default:
+		return ""
 	}
 }
 
@@ -405,13 +578,13 @@ func QuerySummaryWithOptions(ctx context.Context, db *sql.DB, p Period, opts Que
 	if opts.SessionID == nil && firstFullDay <= lastFullDay {
 		// Use pre-aggregated daily rollups for full UTC days and hourly rows only at boundaries.
 		query := fmt.Sprintf(`
-			SELECT app_name, COALESCE(SUM(rx), 0), COALESCE(SUM(tx), 0)
+			SELECT app_name, COALESCE(GROUP_CONCAT(DISTINCT proto), ''), COALESCE(SUM(rx), 0), COALESCE(SUM(tx), 0)
 			FROM (
-				SELECT app_name, rx_bytes AS rx, tx_bytes AS tx
+				SELECT app_name, proto, rx_bytes AS rx, tx_bytes AS tx
 				FROM traffic_daily
 				WHERE day_ts >= ? AND day_ts <= ?%s
 				UNION ALL
-				SELECT app_name, rx_bytes AS rx, tx_bytes AS tx
+				SELECT app_name, proto, rx_bytes AS rx, tx_bytes AS tx
 				FROM traffic_hourly
 				WHERE ((hour_ts >= ? AND hour_ts < ?) OR (hour_ts >= ? AND hour_ts <= ?))%s
 			)
@@ -424,7 +597,7 @@ func QuerySummaryWithOptions(ctx context.Context, db *sql.DB, p Period, opts Que
 		args = append(args, extraArgs...)
 		rows, err = db.QueryContext(ctx, query, args...)
 	} else {
-		query := fmt.Sprintf(`SELECT app_name, COALESCE(SUM(rx_bytes),0), COALESCE(SUM(tx_bytes),0) FROM traffic_hourly WHERE hour_ts >= ? AND hour_ts <= ?%s GROUP BY app_name ORDER BY (SUM(rx_bytes) + SUM(tx_bytes)) DESC, app_name ASC`, extraClause)
+		query := fmt.Sprintf(`SELECT app_name, COALESCE(GROUP_CONCAT(DISTINCT proto), ''), COALESCE(SUM(rx_bytes),0), COALESCE(SUM(tx_bytes),0) FROM traffic_hourly WHERE hour_ts >= ? AND hour_ts <= ?%s GROUP BY app_name ORDER BY (SUM(rx_bytes) + SUM(tx_bytes)) DESC, app_name ASC`, extraClause)
 		args := make([]any, 0, 2+len(extraArgs))
 		args = append(args, startTS, endTS)
 		args = append(args, extraArgs...)
@@ -439,9 +612,9 @@ func QuerySummaryWithOptions(ctx context.Context, db *sql.DB, p Period, opts Que
 	var totalRX, totalTX uint64
 
 	for rows.Next() {
-		var app string
+		var app, rawProtos string
 		var rx, tx uint64
-		if err := rows.Scan(&app, &rx, &tx); err != nil {
+		if err := rows.Scan(&app, &rawProtos, &rx, &tx); err != nil {
 			return SummaryReport{}, err
 		}
 		totalBytes := rx + tx
@@ -449,6 +622,7 @@ func QuerySummaryWithOptions(ctx context.Context, db *sql.DB, p Period, opts Que
 		totalTX += tx
 		apps = append(apps, AppUsage{
 			App:        app,
+			Proto:      normalizeProtoList(rawProtos),
 			RXBytes:    rx,
 			TXBytes:    tx,
 			TotalBytes: totalBytes,

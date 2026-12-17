@@ -48,6 +48,10 @@ func visibleRuneLen(s string) int {
 }
 
 func writeAlignedTable(w io.Writer, rows [][]string) error {
+	return WriteAlignedTableStyled(w, rows, false)
+}
+
+func WriteAlignedTableStyled(w io.Writer, rows [][]string, withRules bool, rightAlign ...bool) error {
 	if len(rows) == 0 {
 		return nil
 	}
@@ -60,30 +64,62 @@ func writeAlignedTable(w io.Writer, rows [][]string) error {
 			}
 		}
 	}
-	for _, row := range rows {
+	totalWidth := (cols - 1) * 2
+	for _, cw := range widths {
+		totalWidth += cw
+	}
+	writeRule := func() error {
+		if !withRules || totalWidth <= 0 {
+			return nil
+		}
+		_, err := io.WriteString(w, "\033[90m"+strings.Repeat("─", totalWidth)+"\033[0m\n")
+		return err
+	}
+
+	for rIdx, row := range rows {
+		if withRules && rIdx == len(rows)-1 && len(rows) > 2 {
+			if err := writeRule(); err != nil {
+				return err
+			}
+		}
 		for c := 0; c < len(row); c++ {
 			if c > 0 {
 				if _, err := io.WriteString(w, "  "); err != nil {
 					return err
 				}
 			}
+			pad := 0
+			if c < cols {
+				pad = widths[c] - visibleRuneLen(row[c])
+			}
+			isRight := c < len(rightAlign) && rightAlign[c]
+			if isRight && pad > 0 {
+				if _, err := io.WriteString(w, strings.Repeat(" ", pad)); err != nil {
+					return err
+				}
+			}
 			if _, err := io.WriteString(w, row[c]); err != nil {
 				return err
 			}
-			if c < len(row)-1 {
-				if pad := widths[c] - visibleRuneLen(row[c]); pad > 0 {
-					if _, err := io.WriteString(w, strings.Repeat(" ", pad)); err != nil {
-						return err
-					}
+			if !isRight && c < len(row)-1 && pad > 0 {
+				if _, err := io.WriteString(w, strings.Repeat(" ", pad)); err != nil {
+					return err
 				}
 			}
 		}
 		if _, err := io.WriteString(w, "\n"); err != nil {
 			return err
 		}
+		if withRules && rIdx == 0 && len(rows) > 1 {
+			if err := writeRule(); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
+
+var partialBlocks = []rune{' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'}
 
 func renderBar(value, max uint64, width int) string {
 	if width <= 0 {
@@ -92,14 +128,38 @@ func renderBar(value, max uint64, width int) string {
 	if max == 0 || value == 0 {
 		return strings.Repeat("░", width)
 	}
-	filled := int(math.Round((float64(value) / float64(max)) * float64(width)))
-	if filled > width {
-		filled = width
+	ratio := float64(value) / float64(max)
+	if ratio > 1 {
+		ratio = 1
 	}
-	if filled < 1 {
-		filled = 1
+	eighths := int(math.Round(ratio * float64(width*8)))
+	if eighths < 1 {
+		eighths = 1
 	}
-	return strings.Repeat("█", filled) + strings.Repeat("░", width-filled)
+	if eighths > width*8 {
+		eighths = width * 8
+	}
+	full := eighths / 8
+	rem := eighths % 8
+
+	var sb strings.Builder
+	sb.Grow(width * 3)
+	for i := 0; i < full; i++ {
+		sb.WriteRune('█')
+	}
+	if full < width {
+		if rem > 0 {
+			sb.WriteRune(partialBlocks[rem])
+			for i := full + 1; i < width; i++ {
+				sb.WriteRune('░')
+			}
+		} else {
+			for i := full; i < width; i++ {
+				sb.WriteRune('░')
+			}
+		}
+	}
+	return sb.String()
 }
 
 func FormatBytes(b uint64, raw bool) string {
@@ -137,13 +197,14 @@ func WriteSummaryWithOptions(w io.Writer, rep SummaryReport, format string, opts
 	case "csv":
 		cw := csv.NewWriter(w)
 		if !opts.NoHeader {
-			if err := cw.Write([]string{"app", "rx_bytes", "tx_bytes", "total_bytes"}); err != nil {
+			if err := cw.Write([]string{"app", "proto", "rx_bytes", "tx_bytes", "total_bytes"}); err != nil {
 				return err
 			}
 		}
 		for _, app := range rep.Apps {
 			record := []string{
 				app.App,
+				app.Proto,
 				strconv.FormatUint(app.RXBytes, 10),
 				strconv.FormatUint(app.TXBytes, 10),
 				strconv.FormatUint(app.TotalBytes, 10),
@@ -161,11 +222,18 @@ func WriteSummaryWithOptions(w io.Writer, rep SummaryReport, format string, opts
 			return err
 		}
 		var rows [][]string
+		protoOrDash := func(p string) string {
+			if p == "" {
+				return "-"
+			}
+			return p
+		}
 
 		if opts.Chart {
 			if !opts.NoHeader {
 				rows = append(rows, []string{
 					colorize(opts.Color, "\033[1;37m", "APP"),
+					colorize(opts.Color, "\033[1;37m", "PROTO"),
 					colorize(opts.Color, "\033[1;37m", "RX"),
 					colorize(opts.Color, "\033[1;37m", "TX"),
 					colorize(opts.Color, "\033[1;37m", "TOTAL"),
@@ -181,6 +249,7 @@ func WriteSummaryWithOptions(w io.Writer, rep SummaryReport, format string, opts
 				share := fmt.Sprintf("%s %5.1f%%", bar, pct)
 				rows = append(rows, []string{
 					app.App,
+					colorize(opts.Color, "\033[90m", protoOrDash(app.Proto)),
 					colorize(opts.Color, "\033[36m", FormatBytes(app.RXBytes, opts.RawBytes)),
 					colorize(opts.Color, "\033[32m", FormatBytes(app.TXBytes, opts.RawBytes)),
 					colorize(opts.Color, "\033[1m", FormatBytes(app.TotalBytes, opts.RawBytes)),
@@ -194,17 +263,19 @@ func WriteSummaryWithOptions(w io.Writer, rep SummaryReport, format string, opts
 			totalBar := colorize(opts.Color, "\033[1;36m", renderBar(rep.Total.TotalBytes, rep.Total.TotalBytes, 10))
 			rows = append(rows, []string{
 				colorize(opts.Color, "\033[1m", "TOTAL"),
+				"",
 				colorize(opts.Color, "\033[1;36m", FormatBytes(rep.Total.RXBytes, opts.RawBytes)),
 				colorize(opts.Color, "\033[1;32m", FormatBytes(rep.Total.TXBytes, opts.RawBytes)),
 				colorize(opts.Color, "\033[1;37m", FormatBytes(rep.Total.TotalBytes, opts.RawBytes)),
 				fmt.Sprintf("%s %5.1f%%", totalBar, totalPct),
 			})
-			return writeAlignedTable(w, rows)
+			return WriteAlignedTableStyled(w, rows, opts.Color && !opts.NoHeader, false, false, true, true, true, false)
 		}
 
 		if !opts.NoHeader {
 			rows = append(rows, []string{
 				colorize(opts.Color, "\033[1;37m", "APP"),
+				colorize(opts.Color, "\033[1;37m", "PROTO"),
 				colorize(opts.Color, "\033[1;37m", "RX"),
 				colorize(opts.Color, "\033[1;37m", "TX"),
 				colorize(opts.Color, "\033[1;37m", "TOTAL"),
@@ -213,6 +284,7 @@ func WriteSummaryWithOptions(w io.Writer, rep SummaryReport, format string, opts
 		for _, app := range rep.Apps {
 			rows = append(rows, []string{
 				app.App,
+				colorize(opts.Color, "\033[90m", protoOrDash(app.Proto)),
 				colorize(opts.Color, "\033[36m", FormatBytes(app.RXBytes, opts.RawBytes)),
 				colorize(opts.Color, "\033[32m", FormatBytes(app.TXBytes, opts.RawBytes)),
 				colorize(opts.Color, "\033[1m", FormatBytes(app.TotalBytes, opts.RawBytes)),
@@ -220,11 +292,12 @@ func WriteSummaryWithOptions(w io.Writer, rep SummaryReport, format string, opts
 		}
 		rows = append(rows, []string{
 			colorize(opts.Color, "\033[1m", "TOTAL"),
+			"",
 			colorize(opts.Color, "\033[1;36m", FormatBytes(rep.Total.RXBytes, opts.RawBytes)),
 			colorize(opts.Color, "\033[1;32m", FormatBytes(rep.Total.TXBytes, opts.RawBytes)),
 			colorize(opts.Color, "\033[1;37m", FormatBytes(rep.Total.TotalBytes, opts.RawBytes)),
 		})
-		return writeAlignedTable(w, rows)
+		return WriteAlignedTableStyled(w, rows, opts.Color && !opts.NoHeader, false, false, true, true, true)
 
 	default:
 		return fmt.Errorf("invalid format %q: must be table, json, or csv", format)
@@ -328,7 +401,7 @@ func WriteAppWithOptions(w io.Writer, rep AppReport, format string, opts FormatO
 				colorize(opts.Color, "\033[1;37m", FormatBytes(rep.Total.TotalBytes, opts.RawBytes)),
 				"",
 			})
-			return writeAlignedTable(w, rows)
+			return WriteAlignedTableStyled(w, rows, opts.Color && !opts.NoHeader, false, true, true, true, false)
 		}
 		rows = append(rows, []string{
 			colorize(opts.Color, "\033[1m", "TOTAL"),
@@ -336,7 +409,7 @@ func WriteAppWithOptions(w io.Writer, rep AppReport, format string, opts FormatO
 			colorize(opts.Color, "\033[1;32m", FormatBytes(rep.Total.TXBytes, opts.RawBytes)),
 			colorize(opts.Color, "\033[1;37m", FormatBytes(rep.Total.TotalBytes, opts.RawBytes)),
 		})
-		return writeAlignedTable(w, rows)
+		return WriteAlignedTableStyled(w, rows, opts.Color && !opts.NoHeader, false, true, true, true)
 
 	default:
 		return fmt.Errorf("invalid format %q: must be table, json, or csv", format)
@@ -427,7 +500,12 @@ func WriteTimelineWithOptions(w io.Writer, rep TimelineReport, format string, op
 				colorize(opts.Color, "\033[1m", FormatBytes(b.TotalBytes, opts.RawBytes)),
 			}
 			if opts.Chart {
-				row = append(row, colorize(opts.Color, "\033[36m", renderBar(b.TotalBytes, maxBucket, 10)))
+				pct := 0.0
+				if rep.Total.TotalBytes > 0 {
+					pct = (float64(b.TotalBytes) / float64(rep.Total.TotalBytes)) * 100.0
+				}
+				bar := colorize(opts.Color, "\033[36m", renderBar(b.TotalBytes, maxBucket, 10))
+				row = append(row, fmt.Sprintf("%s %5.1f%%", bar, pct))
 			}
 			rows = append(rows, row)
 		}
@@ -441,7 +519,7 @@ func WriteTimelineWithOptions(w io.Writer, rep TimelineReport, format string, op
 			totRow = append(totRow, "")
 		}
 		rows = append(rows, totRow)
-		return writeAlignedTable(w, rows)
+		return WriteAlignedTableStyled(w, rows, opts.Color && !opts.NoHeader, false, true, true, true, false)
 
 	default:
 		return fmt.Errorf("invalid format %q: must be table, json, or csv", format)

@@ -182,4 +182,13 @@ func TestWriteWithColor(t *testing.T) {
 	if len(lines) < 3 {
 		t.Fatalf("expected at least 3 lines, got %d", len(lines))
 	}
+	if !strings.Contains(out, "PROTO") || !strings.Contains(out, "─") {
+		t.Fatalf("expected PROTO column and colored table rules, got:\n%s", out)
+	}
+
+	// Sub-character bar precision for partial ratios (e.g. 25%)
+	bar25 := renderBar(25, 100, 10)
+	if !strings.Contains(bar25, "██▌") {
+		t.Fatalf("expected sub-character bar ██▌ for 25%%, got %q", bar25)
+	}
 }

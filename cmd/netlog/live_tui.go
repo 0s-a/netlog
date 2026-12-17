@@ -34,6 +34,7 @@ type sessionAppTotals struct {
 
 type liveRow struct {
 	app       string
+	proto     string
 	rxRate    uint64
 	txRate    uint64
 	totalRate uint64
@@ -55,10 +56,23 @@ type liveSession struct {
 	useColor     bool
 	interactive  bool
 	paused       bool
+	bootMode     bool
+	unitBits     bool
+	hideIdle     bool
+	searchMode   bool
+	filterText   string
+	selectedIdx  int
+	scrollOffset int
+	showDetail   bool
+	showHelp     bool
 	interval     time.Duration
 	sessionByApp map[string]sessionAppTotals
 	sessionRX    uint64
 	sessionTX    uint64
+	bootByApp    map[string]sessionAppTotals
+	bootRX       uint64
+	bootTX       uint64
+	seenIfaces   map[string]bool
 	peakTotal    uint64
 	rxHistory    []uint64
 	txHistory    []uint64
@@ -78,7 +92,28 @@ func newLiveSession(iface, scope string, limit int, stream, rawBytes, jsonOut bo
 		jsonOut:      jsonOut,
 		interval:     time.Second,
 		sessionByApp: make(map[string]sessionAppTotals),
+		bootByApp:    make(map[string]sessionAppTotals),
+		seenIfaces:   make(map[string]bool),
 	}
+}
+
+func (s *liveSession) SetBootBaseline(byApp map[string]sessionAppTotals, rx, tx uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.bootByApp = byApp
+	s.bootRX = rx
+	s.bootTX = tx
+}
+
+func (s *liveSession) Redraw(out io.Writer) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lastTick == nil || s.stream || s.jsonOut {
+		return
+	}
+	rows, totalRX, totalTX := s.computeRowsLocked(*s.lastTick)
+	cols, termRows := s.getTermSize(out)
+	_, _ = out.Write(s.buildTUIFrame(*s.lastTick, rows, totalRX, totalTX, cols, termRows))
 }
 
 func matchScope(scope string, isLAN bool) bool {
@@ -117,6 +152,9 @@ func (s *liveSession) RenderTick(out io.Writer, tick ipc.LiveTick) error {
 	s.lastTick = &tickCopy
 
 	for _, sample := range tick.Samples {
+		if sample.Iface != "" && sample.Iface != "unknown" {
+			s.seenIfaces[sample.Iface] = true
+		}
 		if s.iface != "" && sample.Iface != s.iface {
 			continue
 		}
@@ -154,8 +192,10 @@ func (s *liveSession) RenderTick(out io.Writer, tick ipc.LiveTick) error {
 
 func (s *liveSession) computeRowsLocked(tick ipc.LiveTick) ([]liveRow, uint64, uint64) {
 	type agg struct {
-		rx uint64
-		tx uint64
+		rx     uint64
+		tx     uint64
+		hasTCP bool
+		hasUDP bool
 	}
 	byApp := make(map[string]agg, len(tick.Samples))
 	var totalRX, totalTX uint64
@@ -172,6 +212,12 @@ func (s *liveSession) computeRowsLocked(tick ipc.LiveTick) ([]liveRow, uint64, u
 		a := byApp[sample.App]
 		a.rx += sample.RXBytes
 		a.tx += sample.TXBytes
+		switch sample.Proto {
+		case "tcp":
+			a.hasTCP = true
+		case "udp":
+			a.hasUDP = true
+		}
 		byApp[sample.App] = a
 		totalRX += sample.RXBytes
 		totalTX += sample.TXBytes
@@ -184,18 +230,53 @@ func (s *liveSession) computeRowsLocked(tick ipc.LiveTick) ([]liveRow, uint64, u
 	totalRX /= div
 	totalTX /= div
 
-	rows := make([]liveRow, 0, len(s.sessionByApp))
-	for app, st := range s.sessionByApp {
+	allApps := make(map[string]struct{}, len(s.sessionByApp)+len(s.bootByApp))
+	for app := range s.sessionByApp {
+		allApps[app] = struct{}{}
+	}
+	if s.bootMode {
+		for app := range s.bootByApp {
+			allApps[app] = struct{}{}
+		}
+	}
+
+	filterLower := strings.ToLower(strings.TrimSpace(s.filterText))
+	rows := make([]liveRow, 0, len(allApps))
+	for app := range allApps {
+		if filterLower != "" && !strings.Contains(strings.ToLower(app), filterLower) {
+			continue
+		}
 		a := byApp[app]
 		rxRate := a.rx / div
 		txRate := a.tx / div
+		totalRate := rxRate + txRate
+		if s.hideIdle && totalRate == 0 {
+			continue
+		}
+		st := s.sessionByApp[app]
+		sessRX, sessTX := st.rx, st.tx
+		if s.bootMode {
+			bt := s.bootByApp[app]
+			sessRX += bt.rx
+			sessTX += bt.tx
+		}
+		protoStr := "-"
+		switch {
+		case a.hasTCP && a.hasUDP:
+			protoStr = "tcp/udp"
+		case a.hasTCP:
+			protoStr = "tcp"
+		case a.hasUDP:
+			protoStr = "udp"
+		}
 		rows = append(rows, liveRow{
 			app:       app,
+			proto:     protoStr,
 			rxRate:    rxRate,
 			txRate:    txRate,
-			totalRate: rxRate + txRate,
-			sessionRX: st.rx,
-			sessionTX: st.tx,
+			totalRate: totalRate,
+			sessionRX: sessRX,
+			sessionTX: sessTX,
 		})
 	}
 	sort.Slice(rows, func(i, j int) bool {
@@ -233,10 +314,77 @@ func (s *liveSession) HandleKey(b byte, out io.Writer) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if b == 0x03 {
+		return true
+	}
+
+	if s.searchMode {
+		switch b {
+		case 0x1b:
+			s.searchMode = false
+			s.filterText = ""
+			s.selectedIdx = 0
+			s.scrollOffset = 0
+		case '\r', '\n':
+			s.searchMode = false
+		case 0x7f, 0x08:
+			if len(s.filterText) > 0 {
+				_, size := utf8.DecodeLastRuneInString(s.filterText)
+				s.filterText = s.filterText[:len(s.filterText)-size]
+			}
+			s.selectedIdx = 0
+			s.scrollOffset = 0
+		default:
+			if b >= 0x20 && b <= 0x7e {
+				s.filterText += string(b)
+				s.selectedIdx = 0
+				s.scrollOffset = 0
+			}
+		}
+		if s.lastTick != nil && !s.stream && !s.jsonOut {
+			rows, totalRX, totalTX := s.computeRowsLocked(*s.lastTick)
+			cols, termRows := s.getTermSize(out)
+			_, _ = out.Write(s.buildTUIFrame(*s.lastTick, rows, totalRX, totalTX, cols, termRows))
+		}
+		return false
+	}
+
 	changed := false
 	switch b {
-	case 'q', 'Q', 0x1b, 0x03:
+	case 'q', 'Q':
 		return true
+	case 0x1b:
+		if s.showHelp {
+			s.showHelp = false
+			changed = true
+		} else if s.showDetail {
+			s.showDetail = false
+			changed = true
+		} else if s.filterText != "" {
+			s.filterText = ""
+			s.selectedIdx = 0
+			s.scrollOffset = 0
+			changed = true
+		} else {
+			return true
+		}
+	case '/':
+		s.searchMode = true
+		changed = true
+	case '?':
+		s.showHelp = !s.showHelp
+		changed = true
+	case '\r', '\n':
+		s.showDetail = !s.showDetail
+		changed = true
+	case keyUp, 'k', 'K':
+		if s.selectedIdx > 0 {
+			s.selectedIdx--
+		}
+		changed = true
+	case keyDown, 'j', 'J':
+		s.selectedIdx++
+		changed = true
 	case 's', 'S':
 		s.sortBy = cycleOption(s.sortBy, []string{"total", "rx", "tx", "name"})
 		changed = true
@@ -245,6 +393,26 @@ func (s *liveSession) HandleKey(b byte, out io.Writer) bool {
 		changed = true
 	case 'w', 'W':
 		s.scope = cycleOption(s.scope, []string{"wan", "lan", "all"})
+		changed = true
+	case 'i', 'I':
+		ifaces := make([]string, 0, len(s.seenIfaces)+1)
+		ifaces = append(ifaces, "")
+		for name := range s.seenIfaces {
+			ifaces = append(ifaces, name)
+		}
+		sort.Strings(ifaces[1:])
+		s.iface = cycleOption(s.iface, ifaces)
+		changed = true
+	case 't', 'T':
+		s.bootMode = !s.bootMode
+		changed = true
+	case 'u', 'U':
+		s.unitBits = !s.unitBits
+		changed = true
+	case 'z', 'Z':
+		s.hideIdle = !s.hideIdle
+		s.selectedIdx = 0
+		s.scrollOffset = 0
 		changed = true
 	case ' ':
 		s.paused = !s.paused
@@ -294,22 +462,24 @@ func (s *liveSession) renderStream(out io.Writer, tick ipc.LiveTick, rows []live
 
 	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	if !s.noHeader {
-		fmt.Fprintln(tw, "APP\tRX/s\tTX/s\tTOTAL/s\tSESSION")
+		fmt.Fprintln(tw, "APP\tPROTO\tRX/s\tTX/s\tTOTAL/s\tSESSION")
 	}
 	for _, r := range rows {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
 			r.app,
-			formatRate(r.rxRate, s.rawBytes),
-			formatRate(r.txRate, s.rawBytes),
-			formatRate(r.totalRate, s.rawBytes),
+			r.proto,
+			s.fmtRate(r.rxRate),
+			s.fmtRate(r.txRate),
+			s.fmtRate(r.totalRate),
 			report.FormatBytes(r.sessionRX+r.sessionTX, s.rawBytes),
 		)
 	}
-	fmt.Fprintf(tw, "TOTAL\t%s\t%s\t%s\t%s\n",
-		formatRate(totalRX, s.rawBytes),
-		formatRate(totalTX, s.rawBytes),
-		formatRate(totalRX+totalTX, s.rawBytes),
-		report.FormatBytes(s.sessionRX+s.sessionTX, s.rawBytes),
+	sessRX, sessTX := s.effectiveSessionTotalsLocked()
+	fmt.Fprintf(tw, "TOTAL\t\t%s\t%s\t%s\t%s\n",
+		s.fmtRate(totalRX),
+		s.fmtRate(totalTX),
+		s.fmtRate(totalRX+totalTX),
+		report.FormatBytes(sessRX+sessTX, s.rawBytes),
 	)
 	return tw.Flush()
 }
@@ -429,23 +599,30 @@ func (s *liveSession) buildTUIFrame(tick ipc.LiveTick, rows []liveRow, totalRX, 
 			sparkLen = 5
 		}
 
-		rxVal := padLeftVisible(formatRate(totalRX, s.rawBytes), 11)
-		txVal := padLeftVisible(formatRate(totalTX, s.rawBytes), 11)
-		totVal := padLeftVisible(formatRate(totalRX+totalTX, s.rawBytes), 11)
-		peakVal := formatRate(s.peakTotal, s.rawBytes)
+		rxVal := padLeftVisible(s.fmtRate(totalRX), 11)
+		txVal := padLeftVisible(s.fmtRate(totalTX), 11)
+		totVal := padLeftVisible(s.fmtRate(totalRX+totalTX), 11)
+		peakVal := s.fmtRate(s.peakTotal)
+		sparkScale := maxSlice(append(append([]uint64(nil), s.rxHistory...), s.txHistory...))
 
 		rxSpark := renderSparkline(s.rxHistory, sparkLen)
 		txSpark := renderSparkline(s.txHistory, sparkLen)
 
 		l1 := "  " + p.rx("▼ RX:  "+rxVal, totalRX) + "  " + p.rx(rxSpark, totalRX)
 		l2 := "  " + p.tx("▲ TX:  "+txVal, totalTX) + "  " + p.tx(txSpark, totalTX)
-		l3 := "  " + p.title("Σ TOT: "+totVal) + "  " + p.dim("Peak: "+peakVal)
+		l3 := "  " + p.title("Σ TOT: "+totVal) + "  " + p.dim("Peak: "+peakVal+" │ scale: "+s.fmtRate(sparkScale))
 
+		sessRX, sessTX := s.effectiveSessionTotalsLocked()
+		sessLabel := "Live"
+		if s.bootMode {
+			sessLabel = "Boot"
+		}
 		r1 := fmt.Sprintf("  Interface : %s", ifaceLabel)
 		r2 := fmt.Sprintf("  Scope     : %s  %s Proto: %s", scopeLabel, p.frame("│"), protoLabel)
-		r3 := fmt.Sprintf("  Session   : %s  %s",
-			p.rx("▼ "+report.FormatBytes(s.sessionRX, s.rawBytes), s.sessionRX),
-			p.tx("▲ "+report.FormatBytes(s.sessionTX, s.rawBytes), s.sessionTX))
+		r3 := fmt.Sprintf("  %-10s: %s  %s",
+			sessLabel,
+			p.rx("▼ "+report.FormatBytes(sessRX, s.rawBytes), sessRX),
+			p.tx("▲ "+report.FormatBytes(sessTX, s.rawBytes), sessTX))
 
 		lines = append(lines,
 			p.frame("│")+fitVisible(l1, leftInner)+p.frame("│")+fitVisible(r1, rightInner)+p.frame("│"),
@@ -456,16 +633,17 @@ func (s *liveSession) buildTUIFrame(tick ipc.LiveTick, rows []liveRow, totalRX, 
 	} else {
 		inner := cols - 2
 		title := " ⇅ netlog top "
+		sessRX, sessTX := s.effectiveSessionTotalsLocked()
 		lines = append(lines,
 			p.frame("╭─")+p.title(title)+p.frame(repeatStr("─", inner-visibleLen(title)-1)+"╮"),
 			p.frame("│")+fitVisible(fmt.Sprintf(" %s  %s  %s",
-				p.rx("▼ "+formatRate(totalRX, s.rawBytes), totalRX),
-				p.tx("▲ "+formatRate(totalTX, s.rawBytes), totalTX),
-				p.title("Σ "+formatRate(totalRX+totalTX, s.rawBytes))), inner)+p.frame("│"),
+				p.rx("▼ "+s.fmtRate(totalRX), totalRX),
+				p.tx("▲ "+s.fmtRate(totalTX), totalTX),
+				p.title("Σ "+s.fmtRate(totalRX+totalTX))), inner)+p.frame("│"),
 			p.frame("│")+fitVisible(fmt.Sprintf(" %s │ %s/%s │ Sess: ▼%s ▲%s",
 				ifaceLabel, scopeLabel, protoLabel,
-				report.FormatBytes(s.sessionRX, s.rawBytes),
-				report.FormatBytes(s.sessionTX, s.rawBytes)), inner)+p.frame("│"),
+				report.FormatBytes(sessRX, s.rawBytes),
+				report.FormatBytes(sessTX, s.rawBytes)), inner)+p.frame("│"),
 			p.frame("╰"+repeatStr("─", inner)+"╯"),
 		)
 	}
@@ -473,41 +651,41 @@ func (s *liveSession) buildTUIFrame(tick ipc.LiveTick, rows []liveRow, totalRX, 
 	// Middle panel: Active Applications
 	innerW := cols - 2
 	appsTitle := fmt.Sprintf(" ACTIVE APPLICATIONS (%d) ", len(rows))
+	if s.filterText != "" {
+		appsTitle = fmt.Sprintf(" ACTIVE APPLICATIONS (%d) [/%s] ", len(rows), s.filterText)
+	}
 	if visibleLen(appsTitle) > innerW-1 {
 		appsTitle = truncateVisible(appsTitle, innerW-1)
 	}
 	lines = append(lines, p.frame("╭─")+p.title(appsTitle)+p.frame(repeatStr("─", innerW-visibleLen(appsTitle)-1)+"╮"))
 
-	showSessionCols := cols >= 95
+	showSessionCols := cols >= 102
+	showProtoCol := cols >= 78
 	appColW := 18
 	if cols < 70 {
 		appColW = 12
-	} else if showSessionCols && cols > 105 {
-		appColW += cols - 105
+	} else if showSessionCols && cols > 112 {
+		appColW += cols - 112
 		if appColW > 28 {
 			appColW = 28
 		}
 	}
 
 	if !s.noHeader {
-		var hdr string
+		hdr := " " + padRightVisible("APP", appColW)
+		if showProtoCol {
+			hdr += "  " + padRightVisible("PROTO", 7)
+		}
+		hdr += fmt.Sprintf("  %s  %s  %s  %s",
+			padLeftVisible("RX/s", 11),
+			padLeftVisible("TX/s", 11),
+			padLeftVisible("TOTAL/s", 11),
+			padRightVisible("ACTIVITY", activityWidth),
+		)
 		if showSessionCols {
-			hdr = fmt.Sprintf(" %s  %s  %s  %s  %s  %s  %s",
-				padRightVisible("APP", appColW),
-				padLeftVisible("RX/s", 11),
-				padLeftVisible("TX/s", 11),
-				padLeftVisible("TOTAL/s", 11),
-				padRightVisible("ACTIVITY", activityWidth),
+			hdr += fmt.Sprintf("  %s  %s",
 				padLeftVisible("SESSION RX", 10),
 				padLeftVisible("SESSION TX", 10),
-			)
-		} else {
-			hdr = fmt.Sprintf(" %s  %s  %s  %s  %s",
-				padRightVisible("APP", appColW),
-				padLeftVisible("RX/s", 11),
-				padLeftVisible("TX/s", 11),
-				padLeftVisible("TOTAL/s", 11),
-				padRightVisible("ACTIVITY", activityWidth),
 			)
 		}
 		lines = append(lines,
@@ -516,93 +694,157 @@ func (s *liveSession) buildTUIFrame(tick ipc.LiveTick, rows []liveRow, totalRX, 
 		)
 	}
 
-	// Reserve lines for top panel + table header + bottom border + footer
-	reserved := len(lines) + 2
+	// Clamp selection & scroll window
+	if len(rows) == 0 {
+		s.selectedIdx = 0
+		s.scrollOffset = 0
+	} else {
+		if s.selectedIdx >= len(rows) {
+			s.selectedIdx = len(rows) - 1
+		}
+		if s.selectedIdx < 0 {
+			s.selectedIdx = 0
+		}
+	}
+
+	detailLines := 0
+	if s.showDetail && len(rows) > 0 {
+		detailLines = 4
+	}
+	helpLines := 0
+	if s.showHelp {
+		helpLines = 3
+	}
+
+	reserved := len(lines) + 2 + detailLines + helpLines
 	maxRows := termRows - reserved
 	if maxRows < 1 {
 		maxRows = 1
 	}
-	visibleRows := rows
-	if len(visibleRows) > maxRows {
-		visibleRows = visibleRows[:maxRows]
+	if s.selectedIdx < s.scrollOffset {
+		s.scrollOffset = s.selectedIdx
 	}
+	if s.selectedIdx >= s.scrollOffset+maxRows {
+		s.scrollOffset = s.selectedIdx - maxRows + 1
+	}
+	if s.scrollOffset < 0 {
+		s.scrollOffset = 0
+	}
+
+	endIdx := s.scrollOffset + maxRows
+	if endIdx > len(rows) {
+		endIdx = len(rows)
+	}
+	visibleRows := rows[s.scrollOffset:endIdx]
 
 	totalRateAll := totalRX + totalTX
 	if len(visibleRows) == 0 {
-		lines = append(lines, p.frame("│")+fitVisible(p.dim(" Waiting for traffic..."), innerW)+p.frame("│"))
+		msg := " Waiting for traffic..."
+		if s.filterText != "" || s.hideIdle {
+			msg = " No applications match current filter."
+		}
+		lines = append(lines, p.frame("│")+fitVisible(p.dim(msg), innerW)+p.frame("│"))
 	} else {
-		for _, r := range visibleRows {
+		for idx, r := range visibleRows {
+			absIdx := s.scrollOffset + idx
+			isSelected := s.interactive && absIdx == s.selectedIdx
 			ratio := 0.0
 			if totalRateAll > 0 {
 				ratio = float64(r.totalRate) / float64(totalRateAll)
 			}
 			bar := renderActivityBar(ratio, activityWidth)
 
+			prefix := " "
+			if isSelected {
+				prefix = ">"
+			}
 			appStr := padRightVisible(truncateVisible(r.app, appColW), appColW)
-			rxStr := padLeftVisible(formatRate(r.rxRate, s.rawBytes), 11)
-			txStr := padLeftVisible(formatRate(r.txRate, s.rawBytes), 11)
-			totStr := padLeftVisible(formatRate(r.totalRate, s.rawBytes), 11)
+			protoStr := padRightVisible(r.proto, 7)
+			rxStr := padLeftVisible(s.fmtRate(r.rxRate), 11)
+			txStr := padLeftVisible(s.fmtRate(r.txRate), 11)
+			totStr := padLeftVisible(s.fmtRate(r.totalRate), 11)
 
 			var rowContent string
-			if r.totalRate == 0 {
+			if r.totalRate == 0 && !isSelected {
+				rowContent = prefix + p.dim(appStr)
+				if showProtoCol {
+					rowContent += "  " + p.dim(protoStr)
+				}
+				rowContent += fmt.Sprintf("  %s  %s  %s  %s",
+					p.dim(rxStr), p.dim(txStr), p.dim(totStr), p.dim(bar))
 				if showSessionCols {
-					rowContent = fmt.Sprintf(" %s  %s  %s  %s  %s  %s  %s",
-						p.dim(appStr),
-						p.dim(rxStr),
-						p.dim(txStr),
-						p.dim(totStr),
-						p.dim(bar),
+					rowContent += fmt.Sprintf("  %s  %s",
 						p.dim(padLeftVisible(report.FormatBytes(r.sessionRX, s.rawBytes), 10)),
 						p.dim(padLeftVisible(report.FormatBytes(r.sessionTX, s.rawBytes), 10)),
 					)
-				} else {
-					rowContent = fmt.Sprintf(" %s  %s  %s  %s  %s",
-						p.dim(appStr),
-						p.dim(rxStr),
-						p.dim(txStr),
-						p.dim(totStr),
-						p.dim(bar),
-					)
 				}
 			} else {
+				rowContent = prefix + appStr
+				if showProtoCol {
+					rowContent += "  " + p.dim(protoStr)
+				}
+				rowContent += fmt.Sprintf("  %s  %s  %s  %s",
+					p.rx(rxStr, r.rxRate),
+					p.tx(txStr, r.txRate),
+					totStr,
+					p.activity(ratio, bar),
+				)
 				if showSessionCols {
-					rowContent = fmt.Sprintf(" %s  %s  %s  %s  %s  %s  %s",
-						appStr,
-						p.rx(rxStr, r.rxRate),
-						p.tx(txStr, r.txRate),
-						totStr,
-						p.activity(ratio, bar),
+					rowContent += fmt.Sprintf("  %s  %s",
 						padLeftVisible(report.FormatBytes(r.sessionRX, s.rawBytes), 10),
 						padLeftVisible(report.FormatBytes(r.sessionTX, s.rawBytes), 10),
 					)
-				} else {
-					rowContent = fmt.Sprintf(" %s  %s  %s  %s  %s",
-						appStr,
-						p.rx(rxStr, r.rxRate),
-						p.tx(txStr, r.txRate),
-						totStr,
-						p.activity(ratio, bar),
-					)
 				}
 			}
-			lines = append(lines, p.frame("│")+fitVisible(rowContent, innerW)+p.frame("│"))
+			fitted := fitVisible(rowContent, innerW)
+			if isSelected && s.useColor {
+				fitted = "\033[7m" + stripANSI(fitted) + "\033[0m"
+			}
+			lines = append(lines, p.frame("│")+fitted+p.frame("│"))
 		}
 	}
 
 	lines = append(lines, p.frame("╰"+repeatStr("─", innerW)+"╯"))
+
+	if s.showDetail && len(rows) > 0 {
+		sel := rows[s.selectedIdx]
+		lines = append(lines, s.renderDetailPanel(tick, sel.app, innerW, p)...)
+	}
+	if s.showHelp {
+		lines = append(lines,
+			p.frame("╭─")+p.title(" KEYBOARD SHORTCUTS ")+p.frame(repeatStr("─", innerW-21)+"╮"),
+			p.frame("│")+fitVisible(" [/] Search  [↑/↓/j/k] Select  [Enter] Details  [s] Sort  [p] Proto  [w] Scope  [i] Iface", innerW)+p.frame("│"),
+			p.frame("│")+fitVisible(" [t] Live/Boot  [u] B/s↔bps  [z] Hide Idle  [Space] Pause  [r] Reset  [?] Help  [q] Quit", innerW)+p.frame("│"),
+			p.frame("╰"+repeatStr("─", innerW)+"╯"),
+		)
+	}
 
 	var footer string
 	pauseBadge := ""
 	if s.paused {
 		pauseBadge = " [PAUSED]"
 	}
-	if s.interactive {
-		footer = fmt.Sprintf(" %s%s │ [s] Sort:%s  [p] Proto:%s  [w] Scope:%s  [Space] Pause  [r] Reset  [q] Quit",
+	if s.searchMode {
+		footer = fmt.Sprintf(" Filter: /%s_  ([Enter] apply, [Esc] clear)", s.filterText)
+	} else if s.interactive {
+		unitLabel := "B/s"
+		if s.unitBits {
+			unitLabel = "bps"
+		}
+		footer = fmt.Sprintf(" %s%s │ [s] Sort:%s  [p] Proto:%s  [w] Scope:%s  [i] Iface:%s  [t] %s  [u] %s  [/] Filter  [?] Help  [q] Quit",
 			tick.Timestamp.Local().Format("15:04:05"),
 			pauseBadge,
 			sortLabel,
 			protoLabel,
 			scopeLabel,
+			ifaceLabel,
+			func() string {
+				if s.bootMode {
+					return "Boot"
+				}
+				return "Live"
+			}(),
+			unitLabel,
 		)
 	} else {
 		footer = fmt.Sprintf(" %s%s │ Sort: %s │ Interval: %s │ Ctrl+C to quit",
@@ -767,6 +1009,100 @@ func padLeftVisible(s string, width int) string {
 		return repeatStr(" ", pad) + s
 	}
 	return s
+}
+
+func (s *liveSession) effectiveSessionTotalsLocked() (uint64, uint64) {
+	rx, tx := s.sessionRX, s.sessionTX
+	if s.bootMode {
+		rx += s.bootRX
+		tx += s.bootTX
+	}
+	return rx, tx
+}
+
+func (s *liveSession) fmtRate(b uint64) string {
+	if s.unitBits {
+		return formatBitsRate(b, s.rawBytes)
+	}
+	return formatRate(b, s.rawBytes)
+}
+
+func (s *liveSession) renderDetailPanel(tick ipc.LiveTick, app string, innerW int, p ansiPalette) []string {
+	var tcpRX, tcpTX, udpRX, udpTX, wanTotal, lanTotal uint64
+	ifaces := make(map[string]uint64)
+	for _, sm := range tick.Samples {
+		if sm.App != app {
+			continue
+		}
+		tot := sm.RXBytes + sm.TXBytes
+		if sm.Proto == "tcp" {
+			tcpRX += sm.RXBytes
+			tcpTX += sm.TXBytes
+		} else if sm.Proto == "udp" {
+			udpRX += sm.RXBytes
+			udpTX += sm.TXBytes
+		}
+		if sm.IsLAN {
+			lanTotal += tot
+		} else {
+			wanTotal += tot
+		}
+		if sm.Iface != "" {
+			ifaces[sm.Iface] += tot
+		}
+	}
+	var ifList []string
+	for name, tot := range ifaces {
+		ifList = append(ifList, fmt.Sprintf("%s:%s", name, s.fmtRate(tot)))
+	}
+	sort.Strings(ifList)
+	ifStr := "none"
+	if len(ifList) > 0 {
+		ifStr = strings.Join(ifList, ", ")
+	}
+	title := fmt.Sprintf(" DETAILS: %s ", app)
+	if visibleLen(title) > innerW-1 {
+		title = truncateVisible(title, innerW-1)
+	}
+	line1 := fmt.Sprintf("  TCP: ▼%s ▲%s  │  UDP: ▼%s ▲%s",
+		s.fmtRate(tcpRX), s.fmtRate(tcpTX), s.fmtRate(udpRX), s.fmtRate(udpTX))
+	line2 := fmt.Sprintf("  WAN: %s  │  LAN: %s  │  Ifaces: %s",
+		s.fmtRate(wanTotal), s.fmtRate(lanTotal), ifStr)
+	return []string{
+		p.frame("╭─") + p.title(title) + p.frame(repeatStr("─", innerW-visibleLen(title)-1)+"╮"),
+		p.frame("│") + fitVisible(line1, innerW) + p.frame("│"),
+		p.frame("│") + fitVisible(line2, innerW) + p.frame("│"),
+		p.frame("╰" + repeatStr("─", innerW) + "╯"),
+	}
+}
+
+func maxSlice(vals []uint64) uint64 {
+	var m uint64
+	for _, v := range vals {
+		if v > m {
+			m = v
+		}
+	}
+	return m
+}
+
+func formatBitsRate(bytesPerSec uint64, raw bool) string {
+	bits := bytesPerSec * 8
+	if raw {
+		return fmt.Sprintf("%d bps", bits)
+	}
+	const unit = 1000.0
+	f := float64(bits)
+	if f < unit {
+		return fmt.Sprintf("%d bps", bits)
+	}
+	units := []string{"Kbps", "Mbps", "Gbps", "Tbps"}
+	idx := -1
+	for f >= unit && idx < len(units)-1 {
+		f /= unit
+		idx++
+	}
+	return fmt.Sprintf("%.2f %s", f, units[idx])
 }
 
 func formatRate(b uint64, raw bool) string {

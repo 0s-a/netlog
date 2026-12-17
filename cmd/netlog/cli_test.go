@@ -13,6 +13,8 @@ import (
 	"github.com/husam/netlog/internal/ipc"
 	"github.com/husam/netlog/internal/report"
 	"github.com/husam/netlog/internal/storage"
+	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 )
 
 func seedTestDB(t *testing.T) string {
@@ -85,7 +87,7 @@ func TestCLI_ReportCSV(t *testing.T) {
 	}
 
 	output := buf.String()
-	if !strings.Contains(output, "app,rx_bytes,tx_bytes,total_bytes") {
+	if !strings.Contains(output, "app,proto,rx_bytes,tx_bytes,total_bytes") {
 		t.Fatalf("expected CSV header, got %q", output)
 	}
 	if !strings.Contains(output, "firefox") || !strings.Contains(output, "curl") {
@@ -344,7 +346,7 @@ func TestCLI_HelpGroupsAndDefaultToday(t *testing.T) {
 		t.Fatalf("--help failed: %v", err)
 	}
 	help := helpBuf.String()
-	for _, g := range []string{"MONITORING", "REPORTS", "SYSTEM", "UTILITIES"} {
+	for _, g := range []string{"MONITORING & REPORTS", "SYSTEM", "Additional Commands:"} {
 		if !strings.Contains(help, g) {
 			t.Fatalf("expected help output to contain group %q, got:\n%s", g, help)
 		}
@@ -371,7 +373,7 @@ func TestCLI_SortLastNoHeaderAndEnv(t *testing.T) {
 
 	var out bytes.Buffer
 	cmd := NewRootCmd(time.Now, &out)
-	cmd.SetArgs([]string{"report", "--db", dbPath, "--last", "24h", "-S", "name", "-f", "csv", "--no-header"})
+	cmd.SetArgs([]string{"report", "--db", dbPath, "--last", "24h", "-o", "name", "-f", "csv", "--no-header"})
 	if err := cmd.Execute(); err != nil {
 		t.Fatalf("report --last 24h failed: %v", err)
 	}
@@ -657,5 +659,170 @@ func TestCLI_SessionsAndTimeUnits(t *testing.T) {
 	cmd.SetArgs([]string{"app", "firefox", "--db", dbPath, "--by", "week", "--last", "2w", "-f", "json"})
 	if err := cmd.Execute(); err != nil {
 		t.Fatalf("app --by week --last 2w failed: %v", err)
+	}
+}
+
+func TestCLI_NoShorthandFlagConflicts(t *testing.T) {
+	root := NewRootCmd(time.Now, &bytes.Buffer{})
+	pers := map[string]string{}
+	root.PersistentFlags().VisitAll(func(f *pflag.Flag) {
+		if f.Shorthand != "" {
+			if prev, exists := pers[f.Shorthand]; exists {
+				t.Fatalf("duplicate persistent shorthand -%s: %s and %s", f.Shorthand, prev, f.Name)
+			}
+			pers[f.Shorthand] = f.Name
+		}
+	})
+	var checkCmd func(c *cobra.Command)
+	checkCmd = func(c *cobra.Command) {
+		seen := map[string]string{}
+		for k, v := range pers {
+			seen[k] = v
+		}
+		c.LocalFlags().VisitAll(func(f *pflag.Flag) {
+			if f.Shorthand != "" {
+				if prev, exists := seen[f.Shorthand]; exists && prev != f.Name {
+					t.Fatalf("command %q shorthand -%s conflicts: %s vs %s", c.Name(), f.Shorthand, prev, f.Name)
+				}
+				seen[f.Shorthand] = f.Name
+			}
+		})
+		for _, sub := range c.Commands() {
+			checkCmd(sub)
+		}
+	}
+	checkCmd(root)
+}
+
+func TestCLI_UnifiedShortcutsAndHiddenLegacy(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "netlog.db")
+	store, err := storage.OpenWrite(dbPath)
+	if err != nil {
+		t.Fatalf("OpenWrite: %v", err)
+	}
+	now := time.Now()
+	sid1, _ := store.EnsureBootSession(context.Background(), "b-prev", now.Add(-5*time.Hour).Unix(), now.Add(-3*time.Hour).Unix())
+	sid2, _ := store.EnsureBootSession(context.Background(), "b-cur", now.Add(-1*time.Hour).Unix(), now.Unix())
+	_ = store.UpsertBatch(context.Background(), []storage.TrafficRecord{
+		{HourTS: storage.HourBucket(now.Add(-4 * time.Hour)), SessionID: sid1, AppName: "curl", Iface: "wlan0", Proto: "tcp", RXBytes: 1000, TXBytes: 500},
+		{HourTS: storage.HourBucket(now), SessionID: sid2, AppName: "firefox", Iface: "wlan0", Proto: "udp", RXBytes: 4000, TXBytes: 1000},
+	})
+	_ = store.Close()
+
+	// Short aliases & positional [when]
+	for _, args := range [][]string{
+		{"r", "--db", dbPath},
+		{"r", "7d", "-c", "--db", dbPath},
+		{"r", "month", "--by", "d", "--db", dbPath},
+		{"r", "2026-W51", "--db", dbPath},
+		{"r", "2026-12", "--db", dbPath},
+		{"r", "hour", "--db", dbPath},
+		{"r", "boot", "--db", dbPath},
+		{"a", "firefox", "-b", "--db", dbPath},
+		{"a", "firefox", "2w", "--by", "h", "--db", dbPath},
+		{"b", "--db", dbPath},
+		{"b", "-1", "-c", "-f", "json", "--db", dbPath},
+		{"b", "-l", "--db", dbPath},
+	} {
+		var out bytes.Buffer
+		cmd := NewRootCmd(time.Now, &out)
+		cmd.SetArgs(args)
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("command %v failed: %v", args, err)
+		}
+	}
+
+	// Conflict between positional [when] and --boot/--from returns exitUsage (2)
+	for _, badArgs := range [][]string{
+		{"r", "7d", "--from", "today", "--db", dbPath},
+		{"r", "7d", "-b", "--db", dbPath},
+		{"b", "-l", "0", "--db", dbPath},
+	} {
+		var out bytes.Buffer
+		cmd := NewRootCmd(time.Now, &out)
+		cmd.SetArgs(badArgs)
+		if err := cmd.Execute(); err == nil || exitCodeFor(err) != exitUsage {
+			t.Fatalf("expected exitUsage (2) for %v, got err=%v", badArgs, err)
+		}
+	}
+
+	// Hidden legacy flags must not appear in `netlog report --help`
+	var helpBuf bytes.Buffer
+	hCmd := NewRootCmd(time.Now, &helpBuf)
+	hCmd.SetOut(&helpBuf)
+	hCmd.SetArgs([]string{"report", "--help"})
+	if err := hCmd.Execute(); err != nil {
+		t.Fatalf("report --help: %v", err)
+	}
+	for _, hidden := range []string{"--last", "--period", "--days", "--month"} {
+		if strings.Contains(helpBuf.String(), hidden) {
+			t.Fatalf("expected legacy flag %s to be hidden from report --help", hidden)
+		}
+	}
+}
+
+func TestLiveSession_InteractiveUpgrades(t *testing.T) {
+	sess := newLiveSession("", "all", 0, false, false, false)
+	sess.interactive = true
+	sess.termSizeFn = func() (int, int) { return 120, 30 }
+	sess.SetBootBaseline(map[string]sessionAppTotals{
+		"firefox": {rx: 10000, tx: 2000},
+	}, 10000, 2000)
+
+	tick := ipc.LiveTick{
+		Timestamp: time.Now(),
+		Samples: []ipc.LiveSample{
+			{App: "firefox", Iface: "wlan0", Proto: "tcp", RXBytes: 2048, TXBytes: 512},
+			{App: "curl", Iface: "eth0", Proto: "udp", RXBytes: 0, TXBytes: 0},
+		},
+	}
+	var out bytes.Buffer
+	if err := sess.RenderTick(&out, tick); err != nil {
+		t.Fatalf("RenderTick: %v", err)
+	}
+	if !strings.Contains(stripANSI(out.String()), "PROTO") {
+		t.Fatalf("expected PROTO column in top output")
+	}
+
+	// Live search '/' -> "fire" -> Enter
+	out.Reset()
+	sess.HandleKey('/', &out)
+	for _, ch := range []byte("fire") {
+		sess.HandleKey(ch, &out)
+	}
+	sess.HandleKey('\r', &out)
+	if sess.filterText != "fire" || !strings.Contains(stripANSI(out.String()), "firefox") {
+		t.Fatalf("expected filtered firefox, filter=%q", sess.filterText)
+	}
+	// Clear filter with Esc
+	sess.HandleKey(0x1b, &out)
+	if sess.filterText != "" {
+		t.Fatalf("expected Esc to clear filter, got %q", sess.filterText)
+	}
+
+	// Toggle detail panel (Enter), Boot mode ('t'), Unit ('u'), HideIdle ('z'), Help ('?'), Iface ('i')
+	sess.HandleKey('\r', &out)
+	if !sess.showDetail || !strings.Contains(stripANSI(out.String()), "DETAILS:") {
+		t.Fatalf("expected DETAILS panel after Enter")
+	}
+	sess.HandleKey('t', &out)
+	if !sess.bootMode {
+		t.Fatalf("expected bootMode=true after 't'")
+	}
+	sess.HandleKey('u', &out)
+	if !sess.unitBits || !strings.Contains(stripANSI(out.String()), "bps") {
+		t.Fatalf("expected bps unit after 'u'")
+	}
+	sess.HandleKey('z', &out)
+	if !sess.hideIdle {
+		t.Fatalf("expected hideIdle=true after 'z'")
+	}
+	sess.HandleKey('?', &out)
+	if !sess.showHelp || !strings.Contains(stripANSI(out.String()), "KEYBOARD SHORTCUTS") {
+		t.Fatalf("expected help panel after '?'")
+	}
+	sess.HandleKey('i', &out)
+	if sess.iface == "" {
+		t.Fatalf("expected iface to cycle to an observed interface after 'i'")
 	}
 }

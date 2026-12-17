@@ -29,8 +29,9 @@ func newStatusCmd(out io.Writer, opts *rootOptions) *cobra.Command {
 	var sockPath string
 
 	cmd := &cobra.Command{
-		Use:   "status",
-		Short: "Show netlogd status, kernel BTF support, database size, and drop counters",
+		Use:     "status",
+		Aliases: []string{"st"},
+		Short:   "Show netlogd status, kernel BTF support, database size, and drop counters",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			format, err := resolveFormat(cmd, opts)
 			if err != nil {

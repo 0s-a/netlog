@@ -56,9 +56,13 @@ func newTodayCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobr
 		Use:   "today",
 		Short: "Quick summary of today's network usage",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if by != "" {
-				if by != "hour" {
-					return usageErr(fmt.Errorf("--by on today only supports 'hour', got %q", by))
+			groupBy, err := report.ParseGroupBy(by)
+			if err != nil {
+				return usageErr(err)
+			}
+			if groupBy != "" {
+				if groupBy != "hour" {
+					return usageErr(fmt.Errorf("--by on today only supports 'h'/'hour', got %q", by))
 				}
 				format, err := resolveFormat(cmd, opts)
 				if err != nil {
@@ -70,7 +74,7 @@ func newTodayCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobr
 				}
 				defer store.Close()
 
-				tl, err := report.QueryTimeline(cmd.Context(), store.DB(), report.TodayPeriod(nowFn()), by, report.QueryOptions{
+				tl, err := report.QueryTimeline(cmd.Context(), store.DB(), report.TodayPeriod(nowFn()), groupBy, report.QueryOptions{
 					Iface: f.Iface,
 					Scope: f.Scope,
 					Proto: f.Proto,
@@ -84,31 +88,36 @@ func newTodayCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobr
 		},
 	}
 
-	addFilterFlags(cmd, &f, true)
-	cmd.Flags().StringVar(&by, "by", "", "aggregate timeline by 'hour' instead of per-app summary")
-	cmd.Flags().BoolVarP(&chart, "chart", "c", false, "include percentage share or trend bars in table output")
-	_ = cmd.RegisterFlagCompletionFunc("by", completeFixedValues("hour"))
+	registerFilterFlags(cmd, &f, true)
+	cmd.Flags().StringVar(&by, "by", "", "aggregate timeline by 'h'/'hour'")
+	cmd.Flags().BoolVarP(&chart, "chart", "c", false, "include percentage share or trend bars in output")
+	_ = cmd.RegisterFlagCompletionFunc("by", completeFixedValues("h", "hour"))
 	return cmd
 }
 
 func newReportCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobra.Command {
-	var r rangeOptions
+	var t timeOptions
 	var f filterOptions
 	var chart bool
 	var by string
 
 	cmd := &cobra.Command{
-		Use:   "report",
-		Short: "Report network usage over a specified time period",
+		Use:     "report [when]",
+		Aliases: []string{"r"},
+		Short:   "Report network usage for any period or time unit (default: today)",
+		Example: `  netlog r 7d -c                # Last 7 days with chart
+  netlog r month --by d         # Daily breakdown of this month
+  netlog r 2026-W51 --by h      # Hourly breakdown of ISO week 51`,
+		Args:              cobra.MaximumNArgs(1),
+		ValidArgsFunction: completeTimeSpecs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			format, err := resolveFormat(cmd, opts)
 			if err != nil {
 				return err
 			}
-
-			period, err := resolveReportPeriod(cmd, nowFn, r, 7)
+			groupBy, err := report.ParseGroupBy(by)
 			if err != nil {
-				return err
+				return usageErr(err)
 			}
 
 			store, err := openDB(cmd, opts)
@@ -117,12 +126,13 @@ func newReportCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cob
 			}
 			defer store.Close()
 
-			var sessionID *int64
-			if cmd.Flags().Changed("boot") {
-				sessionID, period, err = resolveSessionByOffset(cmd, nowFn(), store, r.boot)
-				if err != nil {
-					return err
-				}
+			whenArg := ""
+			if len(args) == 1 {
+				whenArg = args[0]
+			}
+			period, sessionID, err := resolveTimeArgs(cmd, nowFn, store, t, whenArg)
+			if err != nil {
+				return err
 			}
 
 			qOpts := report.QueryOptions{
@@ -133,8 +143,8 @@ func newReportCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cob
 				SortBy:    f.SortBy,
 				SessionID: sessionID,
 			}
-			if by != "" {
-				tl, err := report.QueryTimeline(cmd.Context(), store.DB(), period, by, qOpts)
+			if groupBy != "" {
+				tl, err := report.QueryTimeline(cmd.Context(), store.DB(), period, groupBy, qOpts)
 				if err != nil {
 					return usageErrIfValidation(err)
 				}
@@ -150,11 +160,11 @@ func newReportCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cob
 		},
 	}
 
-	registerRangeFlags(cmd, &r, 0, true)
-	addFilterFlags(cmd, &f, true)
-	cmd.Flags().StringVar(&by, "by", "", "aggregate timeline by 'hour', 'day', 'week', or 'month'")
-	cmd.Flags().BoolVarP(&chart, "chart", "c", false, "include percentage share or trend bars in table output")
-	_ = cmd.RegisterFlagCompletionFunc("by", completeFixedValues("hour", "day", "week", "month"))
+	registerTimeFlags(cmd, &t)
+	registerFilterFlags(cmd, &f, true)
+	cmd.Flags().StringVar(&by, "by", "", "aggregate timeline by h/hour, d/day, w/week, or m/month")
+	cmd.Flags().BoolVarP(&chart, "chart", "c", false, "include percentage share or trend bars in output")
+	_ = cmd.RegisterFlagCompletionFunc("by", completeFixedValues("h", "d", "w", "m"))
 
 	return cmd
 }
