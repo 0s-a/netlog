@@ -14,6 +14,9 @@ func runToday(cmd *cobra.Command, nowFn func() time.Time, out io.Writer, opts *r
 	if err != nil {
 		return err
 	}
+	if err := validateFilterFlags(f, true); err != nil {
+		return err
+	}
 
 	store, err := openDB(cmd, opts)
 	if err != nil {
@@ -68,6 +71,9 @@ func newTodayCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobr
 				if err != nil {
 					return err
 				}
+				if err := validateFilterFlags(f, true); err != nil {
+					return err
+				}
 				store, err := openDB(cmd, opts)
 				if err != nil {
 					return err
@@ -119,6 +125,16 @@ func newReportCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cob
 			if err != nil {
 				return usageErr(err)
 			}
+			if err := validateFilterFlags(f, true); err != nil {
+				return err
+			}
+			whenArg := ""
+			if len(args) == 1 {
+				whenArg = args[0]
+			}
+			if err := validateTimeArgs(cmd, nowFn, t, whenArg); err != nil {
+				return err
+			}
 
 			store, err := openDB(cmd, opts)
 			if err != nil {
@@ -126,10 +142,6 @@ func newReportCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cob
 			}
 			defer store.Close()
 
-			whenArg := ""
-			if len(args) == 1 {
-				whenArg = args[0]
-			}
 			period, sessionID, err := resolveTimeArgs(cmd, nowFn, store, t, whenArg)
 			if err != nil {
 				return err

@@ -70,6 +70,24 @@ func newBootCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobra
 			if err != nil {
 				return usageErr(err)
 			}
+			if err := validateFilterFlags(f, true); err != nil {
+				return err
+			}
+
+			// Backwards compatibility: calling `netlog sessions` with no args lists sessions.
+			showList := list || (cmd.CalledAs() == "sessions" && len(posArgs) == 0)
+			if showList && len(posArgs) > 0 {
+				return usageErr(fmt.Errorf("cannot specify both --list and a session offset %q", posArgs[0]))
+			}
+			offsetStr := "0"
+			if !showList {
+				if len(posArgs) == 1 {
+					offsetStr = posArgs[0]
+				}
+				if _, err := parseBootOffset(offsetStr); err != nil {
+					return err
+				}
+			}
 
 			store, err := openDB(cmd, opts)
 			if err != nil {
@@ -78,11 +96,6 @@ func newBootCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobra
 			defer store.Close()
 
 			now := nowFn()
-			// Backwards compatibility: calling `netlog sessions` with no args lists sessions.
-			showList := list || (cmd.CalledAs() == "sessions" && len(posArgs) == 0)
-			if showList && len(posArgs) > 0 {
-				return usageErr(fmt.Errorf("cannot specify both --list and a session offset %q", posArgs[0]))
-			}
 			if showList {
 				limit := f.Limit
 				if limit == 0 && !cmd.Flags().Changed("limit") {
@@ -135,10 +148,6 @@ func newBootCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobra
 				return writeBootSessions(out, items, format, opts)
 			}
 
-			offsetStr := "0"
-			if len(posArgs) == 1 {
-				offsetStr = posArgs[0]
-			}
 			sid, period, err := resolveSessionByOffset(cmd, now, store, offsetStr)
 			if err != nil {
 				return err

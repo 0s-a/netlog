@@ -77,6 +77,44 @@ func registerTimeFlags(cmd *cobra.Command, t *timeOptions) {
 	}
 }
 
+func validateFilterFlags(f filterOptions, withSort bool) error {
+	switch f.Scope {
+	case "", "all", "wan", "lan":
+	default:
+		return usageErr(fmt.Errorf("invalid --scope %q: must be 'all', 'wan', or 'lan'", f.Scope))
+	}
+	switch f.Proto {
+	case "", "all", "tcp", "udp":
+	default:
+		return usageErr(fmt.Errorf("invalid --proto %q: must be 'all', 'tcp', or 'udp'", f.Proto))
+	}
+	if withSort {
+		switch f.SortBy {
+		case "", "total", "rx", "tx", "name":
+		default:
+			return usageErr(fmt.Errorf("invalid --sort %q: must be 'total', 'rx', 'tx', or 'name'", f.SortBy))
+		}
+	}
+	return nil
+}
+
+func parseBootOffset(offsetStr string) (int, error) {
+	if strings.TrimSpace(offsetStr) == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(offsetStr))
+	if err != nil || n > 0 {
+		return 0, usageErr(fmt.Errorf("invalid boot session offset %q: must be <= 0 (e.g. 0, -1, -2)", offsetStr))
+	}
+	return n, nil
+}
+
+// validateTimeArgs checks time-argument conflicts and syntax before opening the database.
+func validateTimeArgs(cmd *cobra.Command, nowFn func() time.Time, t timeOptions, whenArg string) error {
+	_, _, err := resolveTimeArgs(cmd, nowFn, nil, t, whenArg)
+	return err
+}
+
 func resolveTimeArgs(cmd *cobra.Command, nowFn func() time.Time, store *storage.Store, t timeOptions, whenArg string) (report.Period, *int64, error) {
 	hasWhen := strings.TrimSpace(whenArg) != ""
 	hasRange := t.from != "" || t.to != ""
@@ -184,13 +222,9 @@ func resolveTimeArgs(cmd *cobra.Command, nowFn func() time.Time, store *storage.
 }
 
 func resolveSessionByOffset(cmd *cobra.Command, now time.Time, store *storage.Store, offsetStr string) (*int64, report.Period, error) {
-	offset := 0
-	if strings.TrimSpace(offsetStr) != "" {
-		n, err := strconv.Atoi(strings.TrimSpace(offsetStr))
-		if err != nil || n > 0 {
-			return nil, report.Period{}, usageErr(fmt.Errorf("invalid boot session offset %q: must be <= 0 (e.g. 0, -1, -2)", offsetStr))
-		}
-		offset = n
+	offset, err := parseBootOffset(offsetStr)
+	if err != nil {
+		return nil, report.Period{}, err
 	}
 	bs, err := store.ResolveBootSessionByOffset(cmd.Context(), offset)
 	if err != nil {

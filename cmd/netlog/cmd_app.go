@@ -63,6 +63,12 @@ func newAppCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobra.
 			if err != nil {
 				return usageErr(err)
 			}
+			if err := validateFilterFlags(f, false); err != nil {
+				return err
+			}
+			if err := validateTimeArgs(cmd, nowFn, t, whenArg); err != nil {
+				return err
+			}
 
 			store, err := openDB(cmd, opts)
 			if err != nil {

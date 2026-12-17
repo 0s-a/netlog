@@ -118,23 +118,32 @@ func TestCLI_AppHourlyJSON(t *testing.T) {
 }
 
 func TestCLI_FlagValidationErrors(t *testing.T) {
-	var buf bytes.Buffer
 	nowFn := func() time.Time { return time.Now() }
+	missingDB := filepath.Join(t.TempDir(), "missing.db")
 
-	// Test invalid --format returns exitUsage (2)
-	rootCmd := NewRootCmd(nowFn, &buf)
-	rootCmd.SetArgs([]string{"today", "-f", "xml"})
-	err := rootCmd.Execute()
-	if err == nil || exitCodeFor(err) != exitUsage {
-		t.Fatalf("expected exitUsage (2) for invalid --format, got err=%v code=%d", err, exitCodeFor(err))
+	cases := [][]string{
+		{"today", "--db", missingDB, "-f", "xml"},
+		{"today", "--db", missingDB, "-s", "invalid"},
+		{"today", "--db", missingDB, "-p", "icmp"},
+		{"today", "--db", missingDB, "-o", "invalid"},
+		{"report", "--days", "7", "--month", "2026-12"},
+		{"report", "--db", missingDB, "--days", "7", "--month", "2026-12"},
+		{"report", "--db", missingDB, "-s", "invalid"},
+		{"app", "firefox", "--db", missingDB, "30m"},
+		{"app", "firefox", "--db", missingDB, "-p", "icmp"},
+		{"boot", "--db", missingDB, "-l", "0"},
+		{"boot", "--db", missingDB, "5"},
+		{"boot", "--db", missingDB, "abc"},
 	}
 
-	// Test conflicting --days and --month in report returns exitUsage (2)
-	rootCmd2 := NewRootCmd(nowFn, &buf)
-	rootCmd2.SetArgs([]string{"report", "--days", "7", "--month", "2026-12"})
-	err2 := rootCmd2.Execute()
-	if err2 == nil || exitCodeFor(err2) != exitUsage {
-		t.Fatalf("expected exitUsage (2) for conflicting --days and --month, got err=%v code=%d", err2, exitCodeFor(err2))
+	for _, args := range cases {
+		var buf bytes.Buffer
+		cmd := NewRootCmd(nowFn, &buf)
+		cmd.SetArgs(args)
+		err := cmd.Execute()
+		if err == nil || exitCodeFor(err) != exitUsage {
+			t.Fatalf("expected exitUsage (2) for %v, got err=%v code=%d", args, err, exitCodeFor(err))
+		}
 	}
 }
 
