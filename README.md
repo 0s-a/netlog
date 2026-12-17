@@ -1,143 +1,79 @@
-# netlog
+# `netlog`
+
+**English** | [العربية](README.ar.md)
 
 [![CI](https://github.com/0s-a/netlog/actions/workflows/ci.yml/badge.svg)](https://github.com/0s-a/netlog/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/0s-a/netlog)](https://github.com/0s-a/netlog/releases/latest)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Linux eBPF CO-RE](https://img.shields.io/badge/Linux-5.8%2B%20eBPF%20CO--RE-orange)](https://ebpf.io/)
 
-**Lightweight, eBPF-powered per-application network traffic accounting for Linux (`amd64` & `arm64`).**
-
-`netlog` tracks historical TCP and UDP internet usage **per application** with minimal overhead. It consists of two decoupled components:
-- **`netlogd`**: A background daemon using **eBPF CO-RE** (`fentry`/`fexit` on kernel socket hooks) and **SQLite (`WAL`)** to aggregate per-app traffic in memory and flush periodically to disk.
-- **`netlog`**: A fast CLI tool for querying daily, historical, and per-application usage with `Table`, `JSON`, and `CSV` output.
-
-> **Language / اللغة:** **English** | [العربية](README.ar.md)
->
-> **Documentation (`docs/`):**
-> - English: [PRD](docs/en/PRD.md) · [Requirements](docs/en/REQUIREMENTS.md) · [Spec](docs/en/SPEC.md) · [Roadmap](docs/en/ROADMAP.md) · [Changelog](CHANGELOG.md)
-> - العربية: [PRD](docs/ar/PRD.md) · [المتطلبات](docs/ar/REQUIREMENTS.md) · [المواصفة](docs/ar/SPEC.md) · [خارطة الطريق](docs/ar/ROADMAP.md) · [سجل التغييرات](CHANGELOG.ar.md)
-
-```text
-$ netlog today
-APP              RX        TX       TOTAL
-firefox-esr      42.18 MB  3.12 MB  45.30 MB
-dockerd          12.40 MB  1.05 MB  13.45 MB
-curl              6.11 KB  1.99 KB   8.10 KB
-TOTAL            54.59 MB  4.17 MB  58.76 MB
-```
-
----
-
-## Why `netlog`?
-
-| Feature | `netlog` | `vnstat` | `nethogs` |
-|---|---|---|---|
-| **Per-application breakdown** | Yes | No (interface only) | Yes |
-| **Historical storage (days/months)** | Yes (SQLite WAL) | Yes | No (lost on exit) |
-| **Catches short-lived commands (`curl`)** | Yes (kernel-space `comm`) | N/A | Often missed |
-| **Excludes LAN / Loopback** | Yes (IPv4 & IPv6) | No | Partial |
-| **JSON / CSV export** | Yes | Yes | No |
-| **Non-root CLI queries** | Yes (`netlog` group) | Yes | No (`sudo` required) |
+**`netlog`** is a lightweight, zero-dependency Linux per-application network bandwidth monitor powered by **eBPF** (`fentry`/`fexit` CO-RE), a minimal Go daemon (**`netlogd`**, `~8–10 MiB` RSS), **SQLite WAL** storage, and an interactive CLI/TUI (**`netlog`**).
 
 ---
 
 ## Features
 
-- **Per-Application Accounting:** Captures `tgid` and `comm` directly in kernel-space (catching ephemeral processes like `curl`) and resolves full executable names via `/proc/<tgid>/exe`.
-- **Smart Local Filtering:** Excludes Loopback (`127.0.0.0/8`, `::1`), IPv4 LAN (`RFC 1918`, `169.254.0.0/16`), and IPv6 LAN (`fc00::/7`, `fe80::/10`) so only actual internet traffic is counted.
-- **SSD-Friendly Batching:** Aggregates counters in `BPF_MAP_TYPE_PERCPU_HASH` and flushes to SQLite on a configurable interval (default: 60s), plus graceful flush on `SIGINT`/`SIGTERM`.
-- **Fast Historical Queries:** Pre-aggregated `traffic_hourly` and `traffic_daily` (`WITHOUT ROWID`) tables serve 1-year summaries in **~25ms**.
-- **Single CGO-Free Binaries:** Built with Go, `cilium/ebpf`, and `modernc.org/sqlite`.
-- **Least-Privilege Security:** Runs as dedicated `netlog` user with `CAP_BPF`, `CAP_PERFMON`, and `CAP_DAC_READ_SEARCH`, `ProtectSystem=strict`, and `NoNewPrivileges=true`. Non-root users in group `netlog` can read reports without `sudo`.
+- **Per-App Accuracy:** Attributes TCP & UDP RX/TX bytes directly to applications in the Linux kernel (`0.25%` delta vs sysfs).
+- **Ultra-Lightweight:** `netlogd` runs with `GOGC=50`, `GOMEMLIMIT=32MiB`, zero-loss `BatchLookupAndDelete`, and lazy 1-second live sampling (only active when `netlog top` is open).
+- **Interactive Live Monitor (`netlog top`):** Flicker-free ANSI/Unicode split dashboard with RX/TX sparklines, activity bars, and live keyboard controls (`s` sort, `p` proto, `w` scope, `Space` pause, `r` reset, `q` quit).
+- **Boot Session Tracking (`netlog sessions` / `--boot`):** Tracks traffic per OS boot (`boot_id`) so you can inspect current or previous boot sessions (`netlog sessions -1`, `netlog report --boot`).
+- **Flexible Time-Unit Queries:** Supports `--last` (`24h`, `7d`, `2w`, `1mo`, `1y`), `--period` (`today`, `yesterday`, `week`, `last-week`, `month`, `last-month`, `year`, `all`, `boot`), open-ended `--from`, and `--by hour|day|week|month` timelines.
+- **LAN, WAN, Interface & Protocol Breakdown:** Tracks LAN and WAN separately (`track_lan = true`, `--scope all|wan|lan`), per-interface (`-i wlan0`), and per-protocol (`-p tcp|udp|all`).
+- **Process Grouping & Colors:** Automatically groups multi-process apps (Chrome, Firefox, Electron) and colorizes terminal output (respects `--no-color`, `NO_COLOR`, and pipes).
 
 ---
 
-## Requirements
+## Quick Start
 
-- **Runtime:** Linux kernel **5.8+** with BTF (`/sys/kernel/btf/vmlinux`) enabled.
-- **Build:** Go 1.24+, `clang`, `llvm` (`llvm-strip`), `bpftool`, `libbpf-dev`.
-
----
-
-## Quick Install (Prebuilt Release)
+### Build & Install (Linux, Kernel 5.8+ with BTF)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/0s-a/netlog/main/packaging/install.sh | sudo bash
+git clone https://github.com/0s-a/netlog.git
+cd netlog
+make generate && make build
+sudo make install
 ```
 
-To uninstall (`--purge` also removes `/etc/netlog` and `/var/lib/netlog`):
+Add your user to the `netlog` group to query reports and `netlog top` without `sudo`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/0s-a/netlog/main/packaging/install.sh | sudo bash -s -- --uninstall
+sudo usermod -aG netlog $USER
+newgrp netlog
 ```
 
 ---
 
-## Build & Install from Source
+## Usage Examples
 
 ```bash
-# Regenerate vmlinux.h (optional, already included for x86_64) & eBPF Go bindings
-make generate
+# Interactive real-time monitor
+netlog top
 
-# Build single CGO-free binaries: bin/netlogd and bin/netlog
-make build
+# Today's usage (summary or hourly timeline with chart)
+netlog today -c
+netlog today --by hour -c
 
-# Install binaries, systemd unit, and netlog group
-make install
+# Boot sessions (list or inspect previous boot)
+netlog sessions
+netlog sessions -1
+netlog report --boot -c
 
-# Run unit tests & go vet
-make test
-make vet
+# Flexible periods & timelines
+netlog report --last 2w --by day -c
+netlog report --period month --by week -i wlan0 -s wan
+netlog report --from yesterday -p tcp
 
-# Run live kernel eBPF & accuracy integration tests (requires sudo)
-make test-integration
-```
+# Single application history
+netlog app firefox --by week --last 1mo -c
 
-Log out and back in (or run `newgrp netlog`) to query without `sudo`.
-
----
-
-## CLI Usage
-
-Running `netlog` with no subcommand shows today's summary (`netlog today`).
-
-```bash
-# Today's usage (all interfaces or filtered)
-netlog
-netlog today -n 10 -c
-netlog today -i wlan0 -s all    # scope: wan (default), lan, or all
-
-# Historical reports (default: last 7 days)
-netlog report --last 24h
-netlog report --days 30 -S rx   # sort: total (default), rx, tx, or name
-netlog report --month 2026-12
-netlog report --from 2026-12-01 --to 2026-12-08 -i eth0
-
-# Per-application timeline
-netlog app firefox-esr --by day -c
-netlog app curl --last 7d --by hour -i wlan0
-
-# Live throughput monitor (alias: live) & daemon diagnostics
-netlog top -p udp -n 5
-netlog top -i wlan0 --interval 2s --stream
-netlog status -f json
+# System diagnostics & scripts
+netlog status
 netlog doctor
-
-# Shell completion (bash, zsh, fish) & man pages
-netlog completion bash > /etc/bash_completion.d/netlog
-make man                        # generates roff man pages in bin/man/
-
-# Export & scripting flags (also respects NETLOG_FORMAT, NETLOG_CONFIG, NO_COLOR)
-netlog today -p tcp -s all
-netlog report --days 30 -f csv --no-header > usage.csv
-netlog today -f json -b
+netlog today -f json
 ```
-
-Exit codes: `0` success, `1` general/database error, `2` usage/config error, `3` `netlogd` unreachable.
 
 ---
 
-## Configuration (`/etc/netlog/config.toml`)
+## Configuration
+
+Default configuration lives at `/etc/netlog/config.toml` (see [`packaging/config.toml.example`](packaging/config.toml.example)):
 
 ```toml
 [storage]
@@ -146,43 +82,29 @@ flush_interval_sec = 60
 retention_days = 180
 
 [network]
-interface = "all"          # "all" or interface name e.g. "enp2s0"
+interface = "all"
 ignore_loopback = true
 ignore_lan_ipv4 = true
 ignore_lan_ipv6 = true
-track_lan = false          # set true to record LAN traffic separately (--scope lan|all)
+track_lan = true
 
 [filtering]
 excluded_apps = []
-group_apps = true          # group multi-process helpers (e.g. Firefox/Chrome) under one name
-
-# Optional custom process grouping rules (suffix '*' matches prefix)
-# [filtering.app_groups]
-# "code*" = "vscode"
+group_apps = true
 ```
 
 ---
 
-## Project Structure
+## Documentation
 
-```text
-netlog/
-├── bpf/              # eBPF C program (netlog.bpf.c), vmlinux.h, bpf2go & integration tests
-├── cmd/
-│   ├── netlog/       # CLI entrypoint, subcommands, live TUI & raw-mode input
-│   └── netlogd/      # Daemon entrypoint, flush/retention loop, UDS IPC, sd_notify
-├── docs/             # Bilingual documentation (en/ and ar/: PRD, Requirements, Spec, Roadmap, tasks/)
-├── internal/
-│   ├── collector/    # eBPF loader, batch drain, /proc/<tgid>/exe & interface resolvers
-│   ├── config/       # TOML config loader & validator
-│   ├── ipc/          # HTTP-over-UDS server & client (/status, /live)
-│   ├── report/       # Period calculations, SQLite queries, Table/JSON/CSV formatters
-│   └── storage/      # CGO-free SQLite WAL store, migrations, daily rollups, retention
-└── packaging/        # systemd unit, sysusers, tmpfiles, nfpm.yaml, install & pkg scripts
-```
+- [Architecture](docs/en/ARCHITECTURE.md)
+- [CLI Reference](docs/en/CLI_REFERENCE.md)
+- [Changelog](CHANGELOG.md)
+- [Contributing](CONTRIBUTING.md)
+- [Security](SECURITY.md)
 
 ---
 
 ## License
 
-MIT License — see [LICENSE](LICENSE). eBPF kernel code in `bpf/netlog.bpf.c` is dual-licensed `MIT/GPL`.
+Dual-licensed under MIT / GPL (see kernel eBPF license headers and repository files).

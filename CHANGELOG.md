@@ -1,18 +1,25 @@
 # Changelog
 
-All notable changes to `netlog` will be documented in this file.
+[العربية](CHANGELOG.ar.md) | **English**
+
+All notable changes to `netlog` are documented in this file.
+
+## [Unreleased]
+
+### Added
+- **Boot Sessions (`Schema v7`):** Added `boot_sessions` table and `session_id` tracking in `traffic_hourly` + `netlogd` (`EnsureBootSession` / `UpdateBootSessionEnd`), `netlog sessions [offset]`, and `--boot` / `-B` on `report` and `app`.
+- **Timeline Aggregation & Time Units:** Added `QueryTimeline` (`--by hour|day|week|month` on `report`, `app`, `sessions <offset>`, and `--by hour` on `today`), expanded `--last` (`h`, `d`, `w`, `mo`, `y` with `1h` minimum granularity enforcement) and `--period` (`today`, `yesterday`, `week`, `last-week`, `month`, `last-month`, `year`, `all`, `boot`), and open-ended `--from`.
+- **Interactive `netlog top` TUI:** Flicker-free ANSI/Unicode split dashboard with RX/TX sparklines, activity bars, and raw-mode keyboard shortcuts (`s`, `p`, `w`, `Space`, `r`, `q`).
+- **IPC & Diagnostics:** Added `/run/netlog/netlogd.sock` (`netlog status`, `netlog doctor`, `completion`), `systemd` `Type=notify` (`sd_notify`), and kernel `diag_stats` (`map_full_drops`).
+- **LAN, Protocol & App Grouping:** Enabled `track_lan = true` and `--scope all` by default, added TCP/UDP protocol breakdown (`-p`), interface tracking (`-i`), multi-process app grouping (`group_apps`), and ANSI colors across all CLI commands.
+
+### Fixed & Hardened
+- Switched eBPF map draining to atomic `BatchLookupAndDelete` and keyed `ProcResolver` cache by `(tgid, comm)`.
+- Bounded `netlogd` pending buffer (`8192` entries), live IPC clients (`32`), and `ProcResolver` negative lookup TTL (`15s`).
+- Fixed IPv4-mapped IPv6 (`::ffff:0:0/96`) double-counting in `udpv6_sendmsg` and unconnected UDP RX classification in `skb_consume_udp`.
+- Hardened `packaging/netlogd.service`, `nfpm` scripts, and `install.sh`.
 
 ## [v1.0.0] - 2026-12-08
 
 ### Added
-- **eBPF CO-RE Collector (`netlogd`):** Tracks per-application TCP/UDP RX and TX bytes via `fentry`/`fexit` socket hooks (`tcp_sendmsg`, `tcp_cleanup_rbuf`, `udp_sendmsg`, `udpv6_sendmsg`, `skb_consume_udp`) using `BPF_MAP_TYPE_PERCPU_HASH`.
-- **Smart Filtering:** Kernel-space and user-space filtering for Loopback (`127.0.0.0/8`, `::1`), RFC1918/Link-Local IPv4, IPv6 ULA/Link-Local, specific network interface selection, and `excluded_apps`.
-- **Process Resolution:** Captures `tgid` and `group_leader->comm` in kernel-space and resolves full executable names from `/proc/<tgid>/exe` with TTL-bounded caching.
-- **SQLite Storage (`WAL`):** CGO-free `modernc.org/sqlite` store with automatic schema migrations (`traffic_hourly` and `traffic_daily` `WITHOUT ROWID` tables), batched upserts, graceful shutdown flush, and configurable retention pruning.
-- **CLI (`netlog`):** Added `today`, `report` (`--days`, `--month`, `--from`/`--to`), `app` (`--by hour|day`), and `version` subcommands with `--json`, `--csv`, `--bytes`, and `--limit`.
-- **Systemd Packaging:** Added hardened `netlogd.service` (`CAP_BPF`, `CAP_PERFMON`, `CAP_DAC_READ_SEARCH`, `ProtectSystem=strict`, `NoNewPrivileges=true`), `netlog.sysusers`, `netlog.tmpfiles`, and `config.toml.example`.
-
-### Verified Benchmarks & Accuracy
-- Live kernel accuracy within **0.25%** against `/sys/class/net/lo/statistics/`.
-- 1-year report query (50 apps × 8,760 hours) completes in **~24.7ms** (under 200ms target).
-- Daemon CPU usage measured at **~0.14%** on live system.
+- Initial release with eBPF CO-RE collector (`netlogd`), SQLite WAL storage, `netlog` CLI (`today`, `report`, `app`, `version`), and systemd packaging.
