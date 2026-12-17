@@ -48,7 +48,7 @@ jobs:
             cp README.md README.ar.md LICENSE "dist/netlog-${VERSION}-linux-${arch}/"
             cp docs/en/netlog-user-guide.pdf "dist/netlog-${VERSION}-linux-${arch}/docs/en/"
             cp docs/ar/netlog-user-guide.pdf "dist/netlog-${VERSION}-linux-${arch}/docs/ar/"
-            cp man/*.1 "dist/netlog-${VERSION}-linux-${arch}/man/"
+            cp bin/man/*.1 "dist/netlog-${VERSION}-linux-${arch}/man/"
             cp packaging/config.toml.example packaging/netlogd.service packaging/netlog.sysusers packaging/netlog.tmpfiles packaging/install.sh \
               "dist/netlog-${VERSION}-linux-${arch}/packaging/"
             tar -C dist -czf "dist/netlog-${VERSION}-linux-${arch}.tar.gz" "netlog-${VERSION}-linux-${arch}"
