@@ -567,13 +567,19 @@ func TestCLI_SessionsAndTimeUnits(t *testing.T) {
 	}
 	now := time.Now()
 	hourTS := storage.HourBucket(now)
+	sid1, err := store.EnsureBootSession(context.Background(), "test-boot-prev", now.Add(-5*time.Hour).Unix(), now.Add(-3*time.Hour).Unix())
+	if err != nil {
+		t.Fatalf("EnsureBootSession prev: %v", err)
+	}
+	sid2, err := store.EnsureBootSession(context.Background(), "test-boot-cur", now.Add(-1*time.Hour).Unix(), now.Unix())
+	if err != nil {
+		t.Fatalf("EnsureBootSession cur: %v", err)
+	}
 	if err := store.UpsertBatch(context.Background(), []storage.TrafficRecord{
-		{HourTS: hourTS, AppName: "firefox", Iface: "wlan0", IsLAN: false, Proto: "tcp", RXBytes: 4000, TXBytes: 1000},
+		{HourTS: storage.HourBucket(now.Add(-4 * time.Hour)), SessionID: sid1, AppName: "curl", Iface: "wlan0", IsLAN: false, Proto: "tcp", RXBytes: 1000, TXBytes: 500},
+		{HourTS: hourTS, SessionID: sid2, AppName: "firefox", Iface: "wlan0", IsLAN: false, Proto: "tcp", RXBytes: 4000, TXBytes: 1000},
 	}); err != nil {
 		t.Fatalf("UpsertBatch: %v", err)
-	}
-	if err := store.UpsertBootSession(context.Background(), "test-boot-1", now.Add(-1*time.Hour).Unix(), now.Unix()); err != nil {
-		t.Fatalf("UpsertBootSession: %v", err)
 	}
 	_ = store.Close()
 
@@ -587,15 +593,63 @@ func TestCLI_SessionsAndTimeUnits(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &sessions); err != nil {
 		t.Fatalf("unmarshal sessions: %v", err)
 	}
-	if len(sessions) == 0 {
-		t.Fatalf("expected at least 1 boot session")
+	if len(sessions) != 2 || sessions[0].TotalBytes != 5000 || sessions[1].TotalBytes != 1500 {
+		t.Fatalf("unexpected boot sessions: %+v", sessions)
 	}
 
+	// Inspect previous session (-1)
+	out.Reset()
+	cmd = NewRootCmd(time.Now, &out)
+	cmd.SetArgs([]string{"sessions", "--db", dbPath, "-f", "json", "-1"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("sessions -1 failed: %v", err)
+	}
+	var prevRep report.SummaryReport
+	if err := json.Unmarshal(out.Bytes(), &prevRep); err != nil {
+		t.Fatalf("unmarshal prevRep: %v", err)
+	}
+	if len(prevRep.Apps) != 1 || prevRep.Apps[0].App != "curl" {
+		t.Fatalf("expected only curl in session -1, got %+v", prevRep.Apps)
+	}
+
+	// report --boot and --boot=-1
 	out.Reset()
 	cmd = NewRootCmd(time.Now, &out)
 	cmd.SetArgs([]string{"report", "--db", dbPath, "--boot", "-f", "json"})
 	if err := cmd.Execute(); err != nil {
 		t.Fatalf("report --boot failed: %v", err)
+	}
+
+	// report --by day --period week and today --by hour
+	out.Reset()
+	cmd = NewRootCmd(time.Now, &out)
+	cmd.SetArgs([]string{"report", "--db", dbPath, "--period", "week", "--by", "day", "-c"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("report --period week --by day failed: %v", err)
+	}
+	out.Reset()
+	cmd = NewRootCmd(time.Now, &out)
+	cmd.SetArgs([]string{"today", "--db", dbPath, "--by", "hour", "-c"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("today --by hour failed: %v", err)
+	}
+
+	// Reject < 1h duration with exit code 2
+	out.Reset()
+	cmd = NewRootCmd(time.Now, &out)
+	cmd.SetArgs([]string{"report", "--db", dbPath, "--last", "30m"})
+	err = cmd.Execute()
+	if err == nil || exitCodeFor(err) != exitUsage {
+		t.Fatalf("expected exitUsage (2) for --last 30m, got err=%v code=%d", err, exitCodeFor(err))
+	}
+
+	// Reject conflicting flags with exit code 2
+	out.Reset()
+	cmd = NewRootCmd(time.Now, &out)
+	cmd.SetArgs([]string{"report", "--db", dbPath, "--boot", "--days", "7"})
+	err = cmd.Execute()
+	if err == nil || exitCodeFor(err) != exitUsage {
+		t.Fatalf("expected exitUsage (2) for --boot + --days, got err=%v code=%d", err, exitCodeFor(err))
 	}
 
 	out.Reset()

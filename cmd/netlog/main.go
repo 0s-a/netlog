@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -189,7 +190,7 @@ type rangeOptions struct {
 	to     string
 	last   string
 	period string
-	boot   bool
+	boot   string
 }
 
 func currentBootTime(now time.Time) time.Time {
@@ -207,11 +208,20 @@ func registerRangeFlags(cmd *cobra.Command, r *rangeOptions, defaultDays int, wi
 	}
 	cmd.Flags().StringVar(&r.from, "from", "", "start date/time (YYYY-MM-DD, YYYY-MM-DD HH:MM, RFC3339, today, yesterday)")
 	cmd.Flags().StringVar(&r.to, "to", "", "end date/time (defaults to now if omitted with --from)")
-	cmd.Flags().StringVar(&r.last, "last", "", "relative lookback duration (e.g. 30m, 24h, 7d, 2w, 1mo, 1y)")
-	cmd.Flags().StringVar(&r.period, "period", "", "named period: today, yesterday, week, last-week, month, last-month, boot")
-	cmd.Flags().BoolVarP(&r.boot, "boot", "B", false, "report traffic since current device boot (shortcut for --period boot)")
-	_ = cmd.RegisterFlagCompletionFunc("period", completeFixedValues("today", "yesterday", "week", "last-week", "month", "last-month", "boot"))
+	cmd.Flags().StringVar(&r.last, "last", "", "relative lookback duration (e.g. 24h, 7d, 2w, 1mo, 1y)")
+	cmd.Flags().StringVar(&r.period, "period", "", "named period: today, yesterday, week, last-week, month, last-month, year, all, boot")
+	bootFlag := cmd.Flags().VarPF(&stringFlagValue{target: &r.boot}, "boot", "B", "report traffic for a device boot session offset (0 = current, -1 = previous)")
+	bootFlag.NoOptDefVal = "0"
+	_ = cmd.RegisterFlagCompletionFunc("period", completeFixedValues("today", "yesterday", "week", "last-week", "month", "last-month", "year", "all", "boot"))
 }
+
+type stringFlagValue struct {
+	target *string
+}
+
+func (s *stringFlagValue) String() string   { return *s.target }
+func (s *stringFlagValue) Set(v string) error { *s.target = v; return nil }
+func (s *stringFlagValue) Type() string     { return "offset" }
 
 func resolveReportPeriod(cmd *cobra.Command, nowFn func() time.Time, r rangeOptions, defaultDays int) (report.Period, error) {
 	hasDays := cmd.Flags().Changed("days")
@@ -219,7 +229,7 @@ func resolveReportPeriod(cmd *cobra.Command, nowFn func() time.Time, r rangeOpti
 	hasRange := r.from != "" || r.to != ""
 	hasLast := r.last != ""
 	hasNamed := r.period != ""
-	hasBoot := r.boot
+	hasBoot := cmd.Flags().Changed("boot")
 
 	activeModes := 0
 	for _, active := range []bool{hasDays, hasMonth, hasRange, hasLast, hasNamed, hasBoot} {
@@ -260,6 +270,34 @@ func resolveReportPeriod(cmd *cobra.Command, nowFn func() time.Time, r rangeOpti
 		return report.Period{}, usageErr(err)
 	}
 	return period, nil
+}
+
+func resolveSessionByOffset(cmd *cobra.Command, now time.Time, store *storage.Store, offsetStr string) (*int64, report.Period, error) {
+	offset := 0
+	if strings.TrimSpace(offsetStr) != "" {
+		n, err := strconv.Atoi(strings.TrimSpace(offsetStr))
+		if err != nil || n > 0 {
+			return nil, report.Period{}, usageErr(fmt.Errorf("invalid boot session offset %q: must be <= 0 (e.g. 0, -1, -2)", offsetStr))
+		}
+		offset = n
+	}
+	bs, err := store.ResolveBootSessionByOffset(cmd.Context(), offset)
+	if err != nil {
+		if offset == 0 {
+			bt := currentBootTime(now)
+			if !bt.IsZero() {
+				return nil, report.Period{From: bt, To: now}, nil
+			}
+		}
+		return nil, report.Period{}, err
+	}
+	start := time.Unix(bs.StartedAt, 0).In(now.Location())
+	end := time.Unix(bs.EndedAt, 0).In(now.Location())
+	if offset == 0 && now.After(end) {
+		end = now
+	}
+	sid := bs.ID
+	return &sid, report.Period{From: start, To: end}, nil
 }
 
 func addFilterFlags(cmd *cobra.Command, f *filterOptions, withLimitAndSort bool) {

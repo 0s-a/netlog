@@ -33,19 +33,26 @@ type TrafficSink interface {
 	Close() error
 }
 
-// BootSessionRecorder is optionally implemented by TrafficSink to record device boot sessions.
-type BootSessionRecorder interface {
-	UpsertBootSession(ctx context.Context, bootID string, bootTS, lastSeenTS int64) error
+// BootSessionManager is optionally implemented by TrafficSink to record device boot sessions.
+type BootSessionManager interface {
+	EnsureBootSession(ctx context.Context, bootID string, startedAt, now int64) (int64, error)
+	UpdateBootSessionEnd(ctx context.Context, sessionID, endedAt int64) error
+}
+
+// ActiveSessionPruner is optionally implemented by TrafficSink to exclude the active boot session from pruning.
+type ActiveSessionPruner interface {
+	PruneOlderThanWithActive(ctx context.Context, cutoff time.Time, activeSessionIDs ...int64) (int64, error)
 }
 
 const maxPendingEntries = 8192
 
 type pendingKey struct {
-	hourTS int64
-	app    string
-	iface  string
-	isLAN  bool
-	proto  string
+	hourTS    int64
+	sessionID int64
+	app       string
+	iface     string
+	isLAN     bool
+	proto     string
 }
 
 // Daemon coordinates periodic flushing of eBPF traffic stats, lazy live streaming, and daily retention pruning.
@@ -59,6 +66,7 @@ type Daemon struct {
 	logger        *slog.Logger
 
 	mu            sync.Mutex
+	sessionID     int64
 	pending       map[pendingKey]storage.TrafficRecord
 	lastFlushAt   *time.Time
 	liveClientsCh chan int
@@ -145,7 +153,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	flushTicker := time.NewTicker(d.flushInterval)
 	defer flushTicker.Stop()
 
-	d.recordBootSession(ctx, d.now())
+	d.initBootSession(ctx, d.now())
 
 	pruneTicker := time.NewTicker(24 * time.Hour)
 	defer pruneTicker.Stop()
@@ -220,11 +228,16 @@ func (d *Daemon) sampleLive() error {
 
 func (d *Daemon) accumulatePendingLocked(records []storage.TrafficRecord) {
 	warned := false
+	sid := d.sessionID
 	for _, r := range records {
 		if r.RXBytes == 0 && r.TXBytes == 0 {
 			continue
 		}
-		k := pendingKey{hourTS: r.HourTS, app: r.AppName, iface: r.Iface, isLAN: r.IsLAN, proto: r.Proto}
+		recSID := r.SessionID
+		if recSID == 0 {
+			recSID = sid
+		}
+		k := pendingKey{hourTS: r.HourTS, sessionID: recSID, app: r.AppName, iface: r.Iface, isLAN: r.IsLAN, proto: r.Proto}
 		acc, exists := d.pending[k]
 		if !exists && len(d.pending) >= maxPendingEntries {
 			if !warned {
@@ -234,6 +247,7 @@ func (d *Daemon) accumulatePendingLocked(records []storage.TrafficRecord) {
 			d.evictOldestPendingLocked()
 		}
 		acc.HourTS = r.HourTS
+		acc.SessionID = recSID
 		acc.AppName = r.AppName
 		acc.Iface = r.Iface
 		acc.IsLAN = r.IsLAN
@@ -281,7 +295,7 @@ func (d *Daemon) flushOnce(ctx context.Context) error {
 
 	d.mu.Lock()
 	for _, rec := range merged {
-		k := pendingKey{hourTS: rec.HourTS, app: rec.AppName, iface: rec.Iface, isLAN: rec.IsLAN, proto: rec.Proto}
+		k := pendingKey{hourTS: rec.HourTS, sessionID: rec.SessionID, app: rec.AppName, iface: rec.Iface, isLAN: rec.IsLAN, proto: rec.Proto}
 		cur, ok := d.pending[k]
 		if !ok {
 			continue
@@ -304,13 +318,14 @@ func (d *Daemon) flushOnce(ctx context.Context) error {
 	}
 	t := now
 	d.lastFlushAt = &t
+	sid := d.sessionID
 	d.mu.Unlock()
-	d.recordBootSession(ctx, now)
+	d.updateBootSessionEnd(ctx, sid, now)
 	return nil
 }
 
-func (d *Daemon) recordBootSession(ctx context.Context, now time.Time) {
-	rec, ok := d.sink.(BootSessionRecorder)
+func (d *Daemon) initBootSession(ctx context.Context, now time.Time) {
+	mgr, ok := d.sink.(BootSessionManager)
 	if !ok {
 		return
 	}
@@ -318,8 +333,26 @@ func (d *Daemon) recordBootSession(ctx context.Context, now time.Time) {
 	if bootID == "" || bootTS <= 0 {
 		return
 	}
-	if err := rec.UpsertBootSession(ctx, bootID, bootTS, now.Unix()); err != nil {
-		d.logger.Error("record boot session failed", "err", err)
+	id, err := mgr.EnsureBootSession(ctx, bootID, bootTS, now.Unix())
+	if err != nil {
+		d.logger.Error("ensure boot session failed", "err", err)
+		return
+	}
+	d.mu.Lock()
+	d.sessionID = id
+	d.mu.Unlock()
+}
+
+func (d *Daemon) updateBootSessionEnd(ctx context.Context, sessionID int64, now time.Time) {
+	if sessionID <= 0 {
+		return
+	}
+	mgr, ok := d.sink.(BootSessionManager)
+	if !ok {
+		return
+	}
+	if err := mgr.UpdateBootSessionEnd(ctx, sessionID, now.Unix()); err != nil {
+		d.logger.Error("update boot session end failed", "err", err)
 	}
 }
 
@@ -344,7 +377,19 @@ func (d *Daemon) pruneOnce(ctx context.Context) {
 		return
 	}
 	cutoff := d.now().Add(-time.Duration(d.retentionDays) * 24 * time.Hour)
-	deleted, err := d.sink.PruneOlderThan(ctx, cutoff)
+	d.mu.Lock()
+	sid := d.sessionID
+	d.mu.Unlock()
+
+	var (
+		deleted int64
+		err     error
+	)
+	if pruner, ok := d.sink.(ActiveSessionPruner); ok && sid > 0 {
+		deleted, err = pruner.PruneOlderThanWithActive(ctx, cutoff, sid)
+	} else {
+		deleted, err = d.sink.PruneOlderThan(ctx, cutoff)
+	}
 	if err != nil {
 		d.logger.Error("prune failed", "err", err)
 	} else if deleted > 0 {

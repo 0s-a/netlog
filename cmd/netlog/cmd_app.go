@@ -67,7 +67,20 @@ func newAppCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobra.
 			}
 			defer store.Close()
 
-			appRep, err := report.QueryAppWithFilters(cmd.Context(), store.DB(), appName, period, by, f.Iface, f.Scope, f.Proto)
+			var sessionID *int64
+			if cmd.Flags().Changed("boot") {
+				sessionID, period, err = resolveSessionByOffset(cmd, nowFn(), store, r.boot)
+				if err != nil {
+					return err
+				}
+			}
+
+			appRep, err := report.QueryAppWithOptions(cmd.Context(), store.DB(), appName, period, by, report.QueryOptions{
+				Iface:     f.Iface,
+				Scope:     f.Scope,
+				Proto:     f.Proto,
+				SessionID: sessionID,
+			})
 			if err != nil {
 				return usageErrIfValidation(err)
 			}

@@ -183,12 +183,36 @@ CREATE INDEX IF NOT EXISTS idx_traffic_daily_app ON traffic_daily (app_name, day
 		version: 7,
 		sql: `
 CREATE TABLE IF NOT EXISTS boot_sessions (
-	boot_id      TEXT PRIMARY KEY,
-	boot_ts      INTEGER NOT NULL,
-	last_seen_ts INTEGER NOT NULL
+	id         INTEGER PRIMARY KEY AUTOINCREMENT,
+	boot_id    TEXT    NOT NULL UNIQUE,
+	started_at INTEGER NOT NULL,
+	ended_at   INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_boot_sessions_started ON boot_sessions (started_at DESC, id DESC);
+
+CREATE TABLE traffic_hourly_v7 (
+	hour_ts    INTEGER NOT NULL,
+	session_id INTEGER NOT NULL DEFAULT 0,
+	app_name   TEXT    NOT NULL,
+	iface      TEXT    NOT NULL DEFAULT 'unknown',
+	is_lan     INTEGER NOT NULL DEFAULT 0 CHECK (is_lan IN (0, 1)),
+	proto      TEXT    NOT NULL DEFAULT 'unknown',
+	rx_bytes   INTEGER NOT NULL DEFAULT 0 CHECK (rx_bytes >= 0),
+	tx_bytes   INTEGER NOT NULL DEFAULT 0 CHECK (tx_bytes >= 0),
+	PRIMARY KEY (hour_ts, session_id, app_name, iface, is_lan, proto)
 ) WITHOUT ROWID;
 
-CREATE INDEX IF NOT EXISTS idx_boot_sessions_ts ON boot_sessions (boot_ts DESC);
+INSERT INTO traffic_hourly_v7 (hour_ts, session_id, app_name, iface, is_lan, proto, rx_bytes, tx_bytes)
+SELECT hour_ts, 0, app_name, iface, is_lan, proto, rx_bytes, tx_bytes
+FROM traffic_hourly;
+
+DROP TABLE traffic_hourly;
+ALTER TABLE traffic_hourly_v7 RENAME TO traffic_hourly;
+
+CREATE INDEX IF NOT EXISTS idx_traffic_hourly_app        ON traffic_hourly (app_name, hour_ts);
+CREATE INDEX IF NOT EXISTS idx_traffic_hourly_iface_hour ON traffic_hourly (iface, hour_ts);
+CREATE INDEX IF NOT EXISTS idx_traffic_hourly_session    ON traffic_hourly (session_id, hour_ts);
 `,
 	},
 }

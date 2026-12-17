@@ -13,15 +13,16 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// TrafficRecord represents aggregated RX/TX bytes for one app (interface, scope, and protocol) in one UTC hour bucket.
+// TrafficRecord represents aggregated RX/TX bytes for one app (session, interface, scope, and protocol) in one UTC hour bucket.
 type TrafficRecord struct {
-	HourTS  int64
-	AppName string
-	Iface   string
-	IsLAN   bool
-	Proto   string
-	RXBytes uint64
-	TXBytes uint64
+	HourTS    int64
+	SessionID int64
+	AppName   string
+	Iface     string
+	IsLAN     bool
+	Proto     string
+	RXBytes   uint64
+	TXBytes   uint64
 }
 
 // Store wraps a SQLite database handle for netlogd writes or netlog CLI reads.
@@ -134,9 +135,9 @@ func (s *Store) UpsertBatch(ctx context.Context, records []TrafficRecord) error 
 		return fmt.Errorf("begin upsert tx: %w", err)
 	}
 	stmtHour, err := tx.PrepareContext(ctx, `
-		INSERT INTO traffic_hourly (hour_ts, app_name, iface, is_lan, proto, rx_bytes, tx_bytes)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT (hour_ts, app_name, iface, is_lan, proto) DO UPDATE SET
+		INSERT INTO traffic_hourly (hour_ts, session_id, app_name, iface, is_lan, proto, rx_bytes, tx_bytes)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (hour_ts, session_id, app_name, iface, is_lan, proto) DO UPDATE SET
 			rx_bytes = rx_bytes + excluded.rx_bytes,
 			tx_bytes = tx_bytes + excluded.tx_bytes;
 	`)
@@ -173,7 +174,7 @@ func (s *Store) UpsertBatch(ctx context.Context, records []TrafficRecord) error 
 		if proto == "" {
 			proto = "unknown"
 		}
-		if _, err := stmtHour.ExecContext(ctx, rec.HourTS, rec.AppName, rec.Iface, isLAN, proto, rxBytes, txBytes); err != nil {
+		if _, err := stmtHour.ExecContext(ctx, rec.HourTS, rec.SessionID, rec.AppName, rec.Iface, isLAN, proto, rxBytes, txBytes); err != nil {
 			_ = tx.Rollback()
 			return fmt.Errorf("upsert hourly %q: %w", rec.AppName, err)
 		}

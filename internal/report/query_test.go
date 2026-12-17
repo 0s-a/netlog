@@ -3,6 +3,7 @@ package report
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"testing"
 	"time"
 
@@ -71,13 +72,14 @@ func setupTestDB(t *testing.T) *sql.DB {
 	_, err = db.Exec(`
 		CREATE TABLE traffic_hourly (
 			hour_ts INTEGER NOT NULL,
+			session_id INTEGER NOT NULL DEFAULT 0,
 			app_name TEXT NOT NULL,
 			iface TEXT NOT NULL DEFAULT '',
 			is_lan INTEGER NOT NULL DEFAULT 0,
 			proto TEXT NOT NULL DEFAULT 'unknown',
 			rx_bytes INTEGER NOT NULL,
 			tx_bytes INTEGER NOT NULL,
-			PRIMARY KEY (hour_ts, app_name, iface, is_lan, proto)
+			PRIMARY KEY (hour_ts, session_id, app_name, iface, is_lan, proto)
 		) WITHOUT ROWID;
 		CREATE TABLE traffic_daily (
 			day_ts INTEGER NOT NULL,
@@ -257,8 +259,14 @@ func TestTimeUnitsAndNamedPeriods(t *testing.T) {
 	now := time.Date(2026, 12, 17, 14, 30, 0, 0, loc) // Thursday
 	boot := now.Add(-2 * time.Hour)
 
-	if _, err := LastPeriod(now, "30m"); err != nil {
-		t.Fatalf("LastPeriod 30m: %v", err)
+	if _, err := LastPeriod(now, "30m"); err == nil || !strings.Contains(err.Error(), "minimum granularity is 1h") {
+		t.Fatalf("expected minimum granularity error for 30m, got %v", err)
+	}
+	if _, err := LastPeriod(now, "0h"); err == nil {
+		t.Fatalf("expected error for 0h")
+	}
+	if _, err := LastPeriod(now, "24h"); err != nil {
+		t.Fatalf("LastPeriod 24h: %v", err)
 	}
 	pWeek, err := LastPeriod(now, "2w")
 	if err != nil {
@@ -274,12 +282,10 @@ func TestTimeUnitsAndNamedPeriods(t *testing.T) {
 		t.Fatalf("LastPeriod 1y: %v", err)
 	}
 
-	pBoot, err := NamedPeriod(now, "boot", boot)
-	if err != nil {
-		t.Fatalf("NamedPeriod boot: %v", err)
-	}
-	if !pBoot.From.Equal(boot) || !pBoot.To.Equal(now) {
-		t.Fatalf("unexpected boot period: %+v", pBoot)
+	for _, name := range []string{"today", "yesterday", "week", "last-week", "month", "last-month", "year", "all", "boot"} {
+		if _, err := NamedPeriod(now, name, boot); err != nil {
+			t.Fatalf("NamedPeriod %q: %v", name, err)
+		}
 	}
 
 	pFlex, err := FlexibleRangePeriod("yesterday", "", now)
@@ -295,25 +301,38 @@ func TestTimeUnitsAndNamedPeriods(t *testing.T) {
 	ctx := context.Background()
 	h1 := time.Date(2026, 12, 7, 10, 0, 0, 0, loc).Unix()  // week of 2026-12-07
 	h2 := time.Date(2026, 12, 17, 10, 0, 0, 0, loc).Unix() // week of 2026-12-14
-	if _, err := db.Exec(`INSERT INTO traffic_hourly (hour_ts, app_name, iface, is_lan, proto, rx_bytes, tx_bytes) VALUES
+	d1 := time.Date(2026, 12, 7, 0, 0, 0, 0, loc).Unix()
+	d2 := time.Date(2026, 12, 17, 0, 0, 0, 0, loc).Unix()
+	if _, err := db.Exec(`INSERT INTO traffic_hourly (hour_ts, session_id, app_name, iface, is_lan, proto, rx_bytes, tx_bytes) VALUES
+		(?, 1, 'firefox', 'wlan0', 0, 'tcp', 1000, 100),
+		(?, 2, 'firefox', 'wlan0', 0, 'tcp', 2000, 200)`, h1, h2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO traffic_daily (day_ts, app_name, iface, is_lan, proto, rx_bytes, tx_bytes) VALUES
 		(?, 'firefox', 'wlan0', 0, 'tcp', 1000, 100),
-		(?, 'firefox', 'wlan0', 0, 'tcp', 2000, 200)`, h1, h2); err != nil {
+		(?, 'firefox', 'wlan0', 0, 'tcp', 2000, 200)`, d1, d2); err != nil {
 		t.Fatal(err)
 	}
 
-	appWeek, err := QueryAppWithFilters(ctx, db, "firefox", Period{From: time.Date(2026, 12, 1, 0, 0, 0, 0, loc), To: now}, "week", "", "all", "all")
-	if err != nil {
-		t.Fatalf("QueryAppWithFilters week: %v", err)
-	}
-	if len(appWeek.Points) != 2 {
-		t.Fatalf("expected 2 weekly points, got %d", len(appWeek.Points))
+	pMonth := Period{From: time.Date(2026, 12, 1, 0, 0, 0, 0, loc), To: now}
+	for _, grp := range []string{"hour", "day", "week", "month"} {
+		tl, err := QueryTimeline(ctx, db, pMonth, grp, QueryOptions{Scope: "all", Proto: "all"})
+		if err != nil {
+			t.Fatalf("QueryTimeline(%s): %v", grp, err)
+		}
+		if len(tl.Buckets) == 0 || tl.Total.TotalBytes != 3300 {
+			t.Fatalf("QueryTimeline(%s) unexpected result: %+v", grp, tl)
+		}
 	}
 
-	appMonth, err := QueryAppWithFilters(ctx, db, "firefox", Period{From: time.Date(2026, 12, 1, 0, 0, 0, 0, loc), To: now}, "month", "", "all", "all")
-	if err != nil {
-		t.Fatalf("QueryAppWithFilters month: %v", err)
+	sid2 := int64(2)
+	tlSess, err := QueryTimeline(ctx, db, pMonth, "day", QueryOptions{Scope: "all", Proto: "all", SessionID: &sid2})
+	if err != nil || tlSess.Total.TotalBytes != 2200 {
+		t.Fatalf("QueryTimeline with SessionID=2: got %+v, err=%v", tlSess, err)
 	}
-	if len(appMonth.Points) != 1 || appMonth.Points[0].TotalBytes != 3300 {
-		t.Fatalf("expected 1 monthly point with 3300 bytes, got %+v", appMonth.Points)
+
+	appWeek, err := QueryAppWithFilters(ctx, db, "firefox", pMonth, "week", "", "all", "all")
+	if err != nil || len(appWeek.Points) != 2 {
+		t.Fatalf("QueryAppWithFilters week: got %+v, err=%v", appWeek, err)
 	}
 }

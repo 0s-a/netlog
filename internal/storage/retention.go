@@ -7,8 +7,14 @@ import (
 )
 
 // PruneOlderThan deletes hourly records strictly older than cutoff's UTC hour bucket,
-// and removes daily rollup rows strictly older than cutoff's UTC day.
+// removes daily rollup rows strictly older than cutoff's UTC day, and prunes ended
+// boot_sessions that no longer have hourly traffic.
 func (s *Store) PruneOlderThan(ctx context.Context, cutoff time.Time) (int64, error) {
+	return s.PruneOlderThanWithActive(ctx, cutoff)
+}
+
+// PruneOlderThanWithActive behaves like PruneOlderThan while excluding activeSessionIDs from session pruning.
+func (s *Store) PruneOlderThanWithActive(ctx context.Context, cutoff time.Time, activeSessionIDs ...int64) (int64, error) {
 	cutoffTS := HourBucket(cutoff)
 	cutoffDayTS := (cutoffTS / 86400) * 86400
 
@@ -29,7 +35,24 @@ func (s *Store) PruneOlderThan(ctx context.Context, cutoff time.Time) (int64, er
 	if err != nil {
 		return n, fmt.Errorf("prune daily rows affected: %w", err)
 	}
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM boot_sessions WHERE last_seen_ts < ?`, cutoffTS); err != nil {
+
+	pruneSessionsSQL := `
+		DELETE FROM boot_sessions
+		WHERE ended_at < ?
+		  AND NOT EXISTS (SELECT 1 FROM traffic_hourly th WHERE th.session_id = boot_sessions.id)`
+	args := []any{cutoffTS}
+	if len(activeSessionIDs) > 0 {
+		pruneSessionsSQL += ` AND id NOT IN (`
+		for i, id := range activeSessionIDs {
+			if i > 0 {
+				pruneSessionsSQL += `,`
+			}
+			pruneSessionsSQL += `?`
+			args = append(args, id)
+		}
+		pruneSessionsSQL += `)`
+	}
+	if _, err := s.db.ExecContext(ctx, pruneSessionsSQL, args...); err != nil {
 		return n + nDaily, fmt.Errorf("prune boot sessions older than %d: %w", cutoffTS, err)
 	}
 	return n + nDaily, nil

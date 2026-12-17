@@ -12,12 +12,12 @@ import (
 	"unicode/utf8"
 
 	"github.com/husam/netlog/internal/report"
-	"github.com/husam/netlog/internal/storage"
 	"github.com/spf13/cobra"
 )
 
 type bootSessionSummary struct {
-	Index      int       `json:"index"`
+	Offset     int       `json:"offset"`
+	ID         int64     `json:"id"`
 	BootID     string    `json:"boot_id"`
 	Active     bool      `json:"active"`
 	StartedAt  time.Time `json:"started_at"`
@@ -30,12 +30,36 @@ type bootSessionSummary struct {
 
 func newSessionsCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobra.Command {
 	var f filterOptions
+	var by string
+	var chart bool
 
 	cmd := &cobra.Command{
-		Use:     "sessions",
-		Aliases: []string{"boot-sessions"},
-		Short:   "List device boot sessions and their recorded network usage",
+		Use:                "sessions [offset]",
+		Aliases:            []string{"boot-sessions"},
+		Short:              "List device boot sessions or inspect one session by offset (e.g. 0, -1)",
+		DisableFlagParsing: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			var flagArgs []string
+			var posArgs []string
+			for _, a := range args {
+				if isNegativeIntArg(a) {
+					posArgs = append(posArgs, a)
+					continue
+				}
+				flagArgs = append(flagArgs, a)
+			}
+			if err := cmd.Flags().Parse(flagArgs); err != nil {
+				return usageErr(err)
+			}
+			if help, _ := cmd.Flags().GetBool("help"); help {
+				return cmd.Help()
+			}
+			posArgs = append(posArgs, cmd.Flags().Args()...)
+			if len(posArgs) > 1 {
+				return usageErr(fmt.Errorf("accepts at most 1 arg(s), received %d", len(posArgs)))
+			}
+			args = posArgs
+
 			format, err := resolveFormat(cmd, opts)
 			if err != nil {
 				return err
@@ -48,64 +72,80 @@ func newSessionsCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *c
 			defer store.Close()
 
 			now := nowFn()
-			sessions, err := store.ListBootSessions(cmd.Context(), f.Limit)
+			if len(args) == 1 {
+				sid, period, err := resolveSessionByOffset(cmd, now, store, args[0])
+				if err != nil {
+					return err
+				}
+				qOpts := report.QueryOptions{
+					Limit:     f.Limit,
+					Iface:     f.Iface,
+					Scope:     f.Scope,
+					Proto:     f.Proto,
+					SortBy:    f.SortBy,
+					SessionID: sid,
+				}
+				if by != "" {
+					tl, err := report.QueryTimeline(cmd.Context(), store.DB(), period, by, qOpts)
+					if err != nil {
+						return usageErrIfValidation(err)
+					}
+					return report.WriteTimelineWithOptions(out, tl, format, resolveFormatOptions(out, opts, chart))
+				}
+				summary, err := report.QuerySummaryWithOptions(cmd.Context(), store.DB(), period, qOpts)
+				if err != nil {
+					return usageErrIfValidation(err)
+				}
+				return report.WriteSummaryWithOptions(out, summary, format, resolveFormatOptions(out, opts, chart))
+			}
+
+			limit := f.Limit
+			if limit == 0 && !cmd.Flags().Changed("limit") {
+				limit = 20
+			}
+			sessions, err := store.ListBootSessions(cmd.Context(), limit)
 			if err != nil {
 				return err
 			}
 
 			curBootID := readBootID()
-			curBootTime := currentBootTime(now)
-			if curBootID != "" && !curBootTime.IsZero() {
-				found := false
-				for i := range sessions {
-					if sessions[i].BootID == curBootID {
-						sessions[i].LastSeenTS = now.Unix()
-						found = true
-						break
-					}
-				}
-				if !found {
-					sessions = append([]storage.BootSession{{
-						BootID:     curBootID,
-						BootTS:     curBootTime.Unix(),
-						LastSeenTS: now.Unix(),
-					}}, sessions...)
-					if f.Limit > 0 && len(sessions) > f.Limit {
-						sessions = sessions[:f.Limit]
-					}
-				}
-			}
-
 			items := make([]bootSessionSummary, 0, len(sessions))
 			for idx, bs := range sessions {
-				start := time.Unix(bs.BootTS, 0).In(now.Location())
-				end := time.Unix(bs.LastSeenTS, 0).In(now.Location())
+				start := time.Unix(bs.StartedAt, 0).In(now.Location())
+				end := time.Unix(bs.EndedAt, 0).In(now.Location())
 				active := curBootID != "" && bs.BootID == curBootID
 				if active && now.After(end) {
 					end = now
 				}
-				summary, err := report.QuerySummaryWithOptions(cmd.Context(), store.DB(), report.Period{From: start, To: end}, report.QueryOptions{
-					Iface: f.Iface,
-					Scope: f.Scope,
-					Proto: f.Proto,
-				})
-				if err != nil {
-					return usageErrIfValidation(err)
+				rx, tx := bs.RXBytes, bs.TXBytes
+				if f.Iface != "" || (f.Scope != "" && f.Scope != "all") || (f.Proto != "" && f.Proto != "all") {
+					sid := bs.ID
+					summary, err := report.QuerySummaryWithOptions(cmd.Context(), store.DB(), report.Period{From: start, To: end}, report.QueryOptions{
+						Iface:     f.Iface,
+						Scope:     f.Scope,
+						Proto:     f.Proto,
+						SessionID: &sid,
+					})
+					if err != nil {
+						return usageErrIfValidation(err)
+					}
+					rx, tx = summary.Total.RXBytes, summary.Total.TXBytes
 				}
 				dur := end.Sub(start).Truncate(time.Second)
 				if dur < 0 {
 					dur = 0
 				}
 				items = append(items, bootSessionSummary{
-					Index:      idx,
+					Offset:     -idx,
+					ID:         bs.ID,
 					BootID:     bs.BootID,
 					Active:     active,
 					StartedAt:  start,
 					EndedAt:    end,
 					Duration:   dur.String(),
-					RXBytes:    summary.Total.RXBytes,
-					TXBytes:    summary.Total.TXBytes,
-					TotalBytes: summary.Total.TotalBytes,
+					RXBytes:    rx,
+					TXBytes:    tx,
+					TotalBytes: rx + tx,
 				})
 			}
 
@@ -114,7 +154,22 @@ func newSessionsCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *c
 	}
 
 	addFilterFlags(cmd, &f, true)
+	cmd.Flags().StringVar(&by, "by", "", "aggregate single-session timeline by 'hour', 'day', 'week', or 'month'")
+	cmd.Flags().BoolVarP(&chart, "chart", "c", false, "include percentage share or trend bars in single-session output")
+	_ = cmd.RegisterFlagCompletionFunc("by", completeFixedValues("hour", "day", "week", "month"))
 	return cmd
+}
+
+func isNegativeIntArg(s string) bool {
+	if len(s) < 2 || s[0] != '-' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func readBootID() string {
@@ -134,13 +189,13 @@ func writeBootSessions(out io.Writer, items []bootSessionSummary, format string,
 	case "csv":
 		cw := csv.NewWriter(out)
 		if !opts.NoHeader {
-			if err := cw.Write([]string{"index", "boot_id", "active", "started_at", "ended_at", "duration", "rx_bytes", "tx_bytes", "total_bytes"}); err != nil {
+			if err := cw.Write([]string{"offset", "boot_id", "active", "started_at", "ended_at", "duration", "rx_bytes", "tx_bytes", "total_bytes"}); err != nil {
 				return err
 			}
 		}
 		for _, it := range items {
 			if err := cw.Write([]string{
-				strconv.Itoa(it.Index),
+				strconv.Itoa(it.Offset),
 				it.BootID,
 				strconv.FormatBool(it.Active),
 				it.StartedAt.Format(time.RFC3339),
@@ -170,10 +225,9 @@ func writeBootSessions(out io.Writer, items []bootSessionSummary, format string,
 		var rows [][]string
 		if !opts.NoHeader {
 			rows = append(rows, []string{
-				color("\033[1;37m", "#"),
+				color("\033[1;37m", "OFFSET"),
 				color("\033[1;37m", "BOOT ID"),
 				color("\033[1;37m", "STARTED"),
-				color("\033[1;37m", "ENDED"),
 				color("\033[1;37m", "DURATION"),
 				color("\033[1;37m", "RX"),
 				color("\033[1;37m", "TX"),
@@ -185,16 +239,15 @@ func writeBootSessions(out io.Writer, items []bootSessionSummary, format string,
 			if len(shortID) > 8 {
 				shortID = shortID[:8]
 			}
-			ended := it.EndedAt.Format("2006-01-02 15:04")
+			dur := it.Duration
 			if it.Active {
-				ended = color("\033[32m", "active")
+				dur += " " + color("\033[32m", "(active)")
 			}
 			rows = append(rows, []string{
-				strconv.Itoa(it.Index),
+				strconv.Itoa(it.Offset),
 				shortID,
 				it.StartedAt.Format("2006-01-02 15:04"),
-				ended,
-				it.Duration,
+				dur,
 				color("\033[36m", report.FormatBytes(it.RXBytes, opts.RawBytes)),
 				color("\033[32m", report.FormatBytes(it.TXBytes, opts.RawBytes)),
 				color("\033[1m", report.FormatBytes(it.TotalBytes, opts.RawBytes)),

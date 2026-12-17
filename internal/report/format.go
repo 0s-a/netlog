@@ -348,12 +348,103 @@ func formatTimelineTimestamp(t time.Time, groupBy string) string {
 	case "day":
 		return t.Format("2006-01-02")
 	case "week":
-		_, wk := t.ISOWeek()
-		return fmt.Sprintf("%s (W%02d)", t.Format("2006-01-02"), wk)
+		yr, wk := t.ISOWeek()
+		return fmt.Sprintf("%04d-W%02d", yr, wk)
 	case "month":
 		return t.Format("2006-01")
 	default:
 		return t.Format("2006-01-02 15:04:05")
+	}
+}
+
+// WriteTimelineWithOptions formats a TimelineReport as table, json, or csv.
+func WriteTimelineWithOptions(w io.Writer, rep TimelineReport, format string, opts FormatOptions) error {
+	if format == "" {
+		format = "table"
+	}
+
+	switch format {
+	case "json":
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		return enc.Encode(rep)
+
+	case "csv":
+		cw := csv.NewWriter(w)
+		if !opts.NoHeader {
+			if err := cw.Write([]string{"period", "rx_bytes", "tx_bytes", "total_bytes"}); err != nil {
+				return err
+			}
+		}
+		for _, b := range rep.Buckets {
+			if err := cw.Write([]string{
+				b.Label,
+				strconv.FormatUint(b.RXBytes, 10),
+				strconv.FormatUint(b.TXBytes, 10),
+				strconv.FormatUint(b.TotalBytes, 10),
+			}); err != nil {
+				return err
+			}
+		}
+		cw.Flush()
+		return cw.Error()
+
+	case "table":
+		if len(rep.Buckets) == 0 {
+			_, err := fmt.Fprintln(w, "No traffic data recorded for this period.")
+			return err
+		}
+		var rows [][]string
+		var maxBucket uint64
+		if opts.Chart {
+			for _, b := range rep.Buckets {
+				if b.TotalBytes > maxBucket {
+					maxBucket = b.TotalBytes
+				}
+			}
+			if !opts.NoHeader {
+				rows = append(rows, []string{
+					colorize(opts.Color, "\033[1;37m", "PERIOD"),
+					colorize(opts.Color, "\033[1;37m", "RX"),
+					colorize(opts.Color, "\033[1;37m", "TX"),
+					colorize(opts.Color, "\033[1;37m", "TOTAL"),
+					colorize(opts.Color, "\033[1;37m", "TREND"),
+				})
+			}
+		} else if !opts.NoHeader {
+			rows = append(rows, []string{
+				colorize(opts.Color, "\033[1;37m", "PERIOD"),
+				colorize(opts.Color, "\033[1;37m", "RX"),
+				colorize(opts.Color, "\033[1;37m", "TX"),
+				colorize(opts.Color, "\033[1;37m", "TOTAL"),
+			})
+		}
+		for _, b := range rep.Buckets {
+			row := []string{
+				b.Label,
+				colorize(opts.Color, "\033[36m", FormatBytes(b.RXBytes, opts.RawBytes)),
+				colorize(opts.Color, "\033[32m", FormatBytes(b.TXBytes, opts.RawBytes)),
+				colorize(opts.Color, "\033[1m", FormatBytes(b.TotalBytes, opts.RawBytes)),
+			}
+			if opts.Chart {
+				row = append(row, colorize(opts.Color, "\033[36m", renderBar(b.TotalBytes, maxBucket, 10)))
+			}
+			rows = append(rows, row)
+		}
+		totRow := []string{
+			colorize(opts.Color, "\033[1m", "TOTAL"),
+			colorize(opts.Color, "\033[1;36m", FormatBytes(rep.Total.RXBytes, opts.RawBytes)),
+			colorize(opts.Color, "\033[1;32m", FormatBytes(rep.Total.TXBytes, opts.RawBytes)),
+			colorize(opts.Color, "\033[1;37m", FormatBytes(rep.Total.TotalBytes, opts.RawBytes)),
+		}
+		if opts.Chart {
+			totRow = append(totRow, "")
+		}
+		rows = append(rows, totRow)
+		return writeAlignedTable(w, rows)
+
+	default:
+		return fmt.Errorf("invalid format %q: must be table, json, or csv", format)
 	}
 }
 

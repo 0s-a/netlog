@@ -51,6 +51,23 @@ type AppReport struct {
 	Points  []TimelinePoint `json:"points"`
 }
 
+// TimeBucket represents aggregated RX/TX bytes for a single time bucket in a timeline report.
+type TimeBucket struct {
+	Label      string `json:"label"`
+	RXBytes    uint64 `json:"rx_bytes"`
+	TXBytes    uint64 `json:"tx_bytes"`
+	TotalBytes uint64 `json:"total_bytes"`
+}
+
+// TimelineReport represents traffic aggregated across time buckets (hour, day, week, month).
+type TimelineReport struct {
+	Period  Period       `json:"period"`
+	GroupBy string       `json:"group_by"`
+	Unit    string       `json:"unit"`
+	Total   Totals       `json:"total"`
+	Buckets []TimeBucket `json:"buckets"`
+}
+
 func startOfDay(t time.Time) time.Time {
 	loc := t.Location()
 	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, loc)
@@ -170,6 +187,11 @@ func NamedPeriod(now time.Time, name string, bootTime time.Time) (Period, error)
 		thisMonth := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
 		lastMonth := thisMonth.AddDate(0, -1, 0)
 		return Period{From: lastMonth, To: thisMonth.Add(-time.Second)}, nil
+	case "year", "this-year":
+		from := time.Date(now.Year(), 1, 1, 0, 0, 0, 0, now.Location())
+		return Period{From: from, To: endOfDay(now)}, nil
+	case "all":
+		return Period{From: time.Unix(0, 0).In(now.Location()), To: endOfDay(now)}, nil
 	case "boot":
 		if bootTime.IsZero() {
 			return Period{}, fmt.Errorf("boot time is unavailable")
@@ -179,11 +201,12 @@ func NamedPeriod(now time.Time, name string, bootTime time.Time) (Period, error)
 		}
 		return Period{From: bootTime, To: now}, nil
 	default:
-		return Period{}, fmt.Errorf("invalid --period %q: must be today, yesterday, week, last-week, month, last-month, or boot", name)
+		return Period{}, fmt.Errorf("invalid --period %q: must be today, yesterday, week, last-week, month, last-month, year, all, or boot", name)
 	}
 }
 
-// LastPeriod parses a relative duration like "30m", "24h", "7d", "2w", "3mo", or "1y" into a Period ending at now.
+// LastPeriod parses a relative duration like "24h", "7d", "2w", "3mo", or "1y" into a Period ending at now.
+// Durations shorter than 1h are rejected because historical storage uses 1-hour buckets.
 func LastPeriod(now time.Time, expr string) (Period, error) {
 	expr = strings.TrimSpace(strings.ToLower(expr))
 	if expr == "" {
@@ -193,7 +216,7 @@ func LastPeriod(now time.Time, expr string) (Period, error) {
 		nStr := strings.TrimSuffix(expr, "mo")
 		n, err := strconv.Atoi(nStr)
 		if err != nil || n <= 0 {
-			return Period{}, fmt.Errorf("invalid --last duration %q: expected e.g. 30m, 24h, 7d, 2w, 1mo, 1y", expr)
+			return Period{}, fmt.Errorf("invalid --last duration %q: expected e.g. 24h, 7d, 2w, 1mo, 1y", expr)
 		}
 		return Period{From: startOfDay(now.AddDate(0, -n, 0)), To: endOfDay(now)}, nil
 	}
@@ -201,7 +224,7 @@ func LastPeriod(now time.Time, expr string) (Period, error) {
 		nStr := strings.TrimSuffix(expr, "y")
 		n, err := strconv.Atoi(nStr)
 		if err != nil || n <= 0 {
-			return Period{}, fmt.Errorf("invalid --last duration %q: expected e.g. 30m, 24h, 7d, 2w, 1mo, 1y", expr)
+			return Period{}, fmt.Errorf("invalid --last duration %q: expected e.g. 24h, 7d, 2w, 1mo, 1y", expr)
 		}
 		return Period{From: startOfDay(now.AddDate(-n, 0, 0)), To: endOfDay(now)}, nil
 	}
@@ -209,7 +232,7 @@ func LastPeriod(now time.Time, expr string) (Period, error) {
 		nStr := strings.TrimSuffix(expr, "w")
 		n, err := strconv.Atoi(nStr)
 		if err != nil || n <= 0 {
-			return Period{}, fmt.Errorf("invalid --last duration %q: expected e.g. 30m, 24h, 7d, 2w, 1mo, 1y", expr)
+			return Period{}, fmt.Errorf("invalid --last duration %q: expected e.g. 24h, 7d, 2w, 1mo, 1y", expr)
 		}
 		return DaysPeriod(now, n*7)
 	}
@@ -217,13 +240,16 @@ func LastPeriod(now time.Time, expr string) (Period, error) {
 		nStr := strings.TrimSuffix(expr, "d")
 		n, err := strconv.Atoi(nStr)
 		if err != nil || n <= 0 {
-			return Period{}, fmt.Errorf("invalid --last duration %q: expected e.g. 30m, 24h, 7d, 2w, 1mo, 1y", expr)
+			return Period{}, fmt.Errorf("invalid --last duration %q: expected e.g. 24h, 7d, 2w, 1mo, 1y", expr)
 		}
 		return DaysPeriod(now, n)
 	}
 	d, err := time.ParseDuration(expr)
 	if err != nil || d <= 0 {
-		return Period{}, fmt.Errorf("invalid --last duration %q: expected e.g. 30m, 24h, 7d, 2w, 1mo, 1y", expr)
+		return Period{}, fmt.Errorf("invalid --last duration %q: expected e.g. 24h, 7d, 2w, 1mo, 1y", expr)
+	}
+	if d < time.Hour {
+		return Period{}, fmt.Errorf("minimum granularity is 1h; use 'netlog top' for real-time monitoring")
 	}
 	return Period{From: now.Add(-d), To: now}, nil
 }
@@ -260,11 +286,12 @@ func resolveProtoFilter(proto string) (string, []any, error) {
 
 // QueryOptions configures filtering and sorting for summary queries.
 type QueryOptions struct {
-	Limit  int
-	Iface  string
-	Scope  string
-	Proto  string
-	SortBy string
+	Limit     int
+	Iface     string
+	Scope     string
+	Proto     string
+	SortBy    string
+	SessionID *int64
 }
 
 // SortApps sorts AppUsage rows by total, rx, tx, or name.
@@ -369,9 +396,13 @@ func QuerySummaryWithOptions(ctx context.Context, db *sql.DB, p Period, opts Que
 		extraClause += " AND iface = ?"
 		extraArgs = append(extraArgs, iface)
 	}
+	if opts.SessionID != nil {
+		extraClause += " AND session_id = ?"
+		extraArgs = append(extraArgs, *opts.SessionID)
+	}
 
 	var rows *sql.Rows
-	if firstFullDay <= lastFullDay {
+	if opts.SessionID == nil && firstFullDay <= lastFullDay {
 		// Use pre-aggregated daily rollups for full UTC days and hourly rows only at boundaries.
 		query := fmt.Sprintf(`
 			SELECT app_name, COALESCE(SUM(rx), 0), COALESCE(SUM(tx), 0)
@@ -456,16 +487,24 @@ func QueryApp(ctx context.Context, db *sql.DB, appName string, p Period, groupBy
 }
 
 func QueryAppWithFilters(ctx context.Context, db *sql.DB, appName string, p Period, groupBy string, iface, scope, proto string) (AppReport, error) {
+	return QueryAppWithOptions(ctx, db, appName, p, groupBy, QueryOptions{
+		Iface: iface,
+		Scope: scope,
+		Proto: proto,
+	})
+}
+
+func QueryAppWithOptions(ctx context.Context, db *sql.DB, appName string, p Period, groupBy string, opts QueryOptions) (AppReport, error) {
 	switch groupBy {
 	case "hour", "day", "week", "month":
 	default:
 		return AppReport{}, fmt.Errorf("invalid groupBy %q: must be 'hour', 'day', 'week', or 'month'", groupBy)
 	}
-	scopeClause, scopeArgs, err := resolveScopeFilter(scope)
+	scopeClause, scopeArgs, err := resolveScopeFilter(opts.Scope)
 	if err != nil {
 		return AppReport{}, err
 	}
-	protoClause, protoArgs, err := resolveProtoFilter(proto)
+	protoClause, protoArgs, err := resolveProtoFilter(opts.Proto)
 	if err != nil {
 		return AppReport{}, err
 	}
@@ -477,9 +516,13 @@ func QueryAppWithFilters(ctx context.Context, db *sql.DB, appName string, p Peri
 	args := []any{appName, startTS, endTS}
 	args = append(args, scopeArgs...)
 	args = append(args, protoArgs...)
-	if iface != "" {
+	if opts.Iface != "" {
 		extraClause += " AND iface = ?"
-		args = append(args, iface)
+		args = append(args, opts.Iface)
+	}
+	if opts.SessionID != nil {
+		extraClause += " AND session_id = ?"
+		args = append(args, *opts.SessionID)
 	}
 
 	query := fmt.Sprintf(`SELECT hour_ts, SUM(rx_bytes), SUM(tx_bytes) FROM traffic_hourly WHERE app_name = ? AND hour_ts >= ? AND hour_ts <= ?%s GROUP BY hour_ts ORDER BY hour_ts ASC`, extraClause)
@@ -561,5 +604,134 @@ func QueryAppWithFilters(ctx context.Context, db *sql.DB, appName string, p Peri
 			TotalBytes: totalRX + totalTX,
 		},
 		Points: points,
+	}, nil
+}
+
+// QueryTimeline aggregates traffic across time buckets (hour, day, week, or month).
+func QueryTimeline(ctx context.Context, db *sql.DB, p Period, groupBy string, opts QueryOptions) (TimelineReport, error) {
+	switch groupBy {
+	case "hour", "day", "week", "month":
+	default:
+		return TimelineReport{}, fmt.Errorf("invalid groupBy %q: must be 'hour', 'day', 'week', or 'month'", groupBy)
+	}
+	scopeClause, scopeArgs, err := resolveScopeFilter(opts.Scope)
+	if err != nil {
+		return TimelineReport{}, err
+	}
+	protoClause, protoArgs, err := resolveProtoFilter(opts.Proto)
+	if err != nil {
+		return TimelineReport{}, err
+	}
+
+	startTS := p.From.UTC().Truncate(time.Hour).Unix()
+	endTS := p.To.UTC().Truncate(time.Hour).Unix()
+
+	extraClause := scopeClause + protoClause
+	var extraArgs []any
+	extraArgs = append(extraArgs, scopeArgs...)
+	extraArgs = append(extraArgs, protoArgs...)
+	if opts.Iface != "" {
+		extraClause += " AND iface = ?"
+		extraArgs = append(extraArgs, opts.Iface)
+	}
+	if opts.SessionID != nil {
+		extraClause += " AND session_id = ?"
+		extraArgs = append(extraArgs, *opts.SessionID)
+	}
+
+	var query string
+	var args []any
+	if groupBy != "hour" && opts.SessionID == nil {
+		const daySec int64 = 86400
+		startDay := (startTS / daySec) * daySec
+		endDay := (endTS / daySec) * daySec
+		query = fmt.Sprintf(`SELECT day_ts, SUM(rx_bytes), SUM(tx_bytes) FROM traffic_daily WHERE day_ts >= ? AND day_ts <= ?%s GROUP BY day_ts ORDER BY day_ts ASC`, extraClause)
+		args = append(args, startDay, endDay)
+		args = append(args, extraArgs...)
+	} else {
+		query = fmt.Sprintf(`SELECT hour_ts, SUM(rx_bytes), SUM(tx_bytes) FROM traffic_hourly WHERE hour_ts >= ? AND hour_ts <= ?%s GROUP BY hour_ts ORDER BY hour_ts ASC`, extraClause)
+		args = append(args, startTS, endTS)
+		args = append(args, extraArgs...)
+	}
+
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return TimelineReport{}, err
+	}
+	defer rows.Close()
+
+	loc := p.From.Location()
+	singleDay := p.From.In(loc).Format("2006-01-02") == p.To.In(loc).Format("2006-01-02")
+	type bucketAcc struct {
+		sortTS int64
+		bucket TimeBucket
+	}
+	accMap := make(map[int64]*bucketAcc)
+	var keys []int64
+	var totalRX, totalTX uint64
+
+	for rows.Next() {
+		var ts int64
+		var rx, tx uint64
+		if err := rows.Scan(&ts, &rx, &tx); err != nil {
+			return TimelineReport{}, err
+		}
+		totalRX += rx
+		totalTX += tx
+
+		t := time.Unix(ts, 0).In(loc)
+		var bTime time.Time
+		var label string
+		switch groupBy {
+		case "hour":
+			bTime = t
+			if singleDay {
+				label = t.Format("15:00")
+			} else {
+				label = t.Format("2006-01-02 15:00")
+			}
+		case "day":
+			bTime = startOfDay(t)
+			label = bTime.Format("2006-01-02")
+		case "week":
+			bTime = startOfWeek(t)
+			yr, wk := bTime.ISOWeek()
+			label = fmt.Sprintf("%04d-W%02d", yr, wk)
+		case "month":
+			bTime = time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, loc)
+			label = bTime.Format("2006-01")
+		}
+
+		k := bTime.Unix()
+		acc, exists := accMap[k]
+		if !exists {
+			acc = &bucketAcc{sortTS: k, bucket: TimeBucket{Label: label}}
+			accMap[k] = acc
+			keys = append(keys, k)
+		}
+		acc.bucket.RXBytes += rx
+		acc.bucket.TXBytes += tx
+		acc.bucket.TotalBytes = acc.bucket.RXBytes + acc.bucket.TXBytes
+	}
+	if err := rows.Err(); err != nil {
+		return TimelineReport{}, err
+	}
+
+	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+	buckets := make([]TimeBucket, 0, len(keys))
+	for _, k := range keys {
+		buckets = append(buckets, accMap[k].bucket)
+	}
+
+	return TimelineReport{
+		Period:  p,
+		GroupBy: groupBy,
+		Unit:    "bytes",
+		Total: Totals{
+			RXBytes:    totalRX,
+			TXBytes:    totalTX,
+			TotalBytes: totalRX + totalTX,
+		},
+		Buckets: buckets,
 	}, nil
 }
