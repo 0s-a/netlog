@@ -97,6 +97,7 @@ group_apps = true
 
 ## التوثيق
 
+- [دليل الاستخدام المفصّل (PDF)](docs/ar/netlog-user-guide.pdf)
 - [المعمارية التقنية](docs/ar/ARCHITECTURE.md)
 - [مرجع الأوامر](docs/ar/CLI_REFERENCE.md)
 - [سجل التغييرات](CHANGELOG.ar.md)

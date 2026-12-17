@@ -97,6 +97,7 @@ group_apps = true
 
 ## Documentation
 
+- [User Guide (PDF)](docs/en/netlog-user-guide.pdf)
 - [Architecture](docs/en/ARCHITECTURE.md)
 - [CLI Reference](docs/en/CLI_REFERENCE.md)
 - [Changelog](CHANGELOG.md)
