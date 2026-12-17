@@ -56,7 +56,7 @@ jobs:
           for arch in amd64 arm64; do
             export ARCH="${arch}"
             export BIN_DIR="dist/netlog-${VERSION}-linux-${arch}"
-            envsubst < .nfpm.yaml > dist/nfpm-rendered.yaml
+            envsubst < packaging/nfpm.yaml > dist/nfpm-rendered.yaml
             "$NFPM" package --config dist/nfpm-rendered.yaml --packager deb --target dist/
             "$NFPM" package --config dist/nfpm-rendered.yaml --packager rpm --target dist/
           done

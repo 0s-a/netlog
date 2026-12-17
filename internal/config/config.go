@@ -55,7 +55,7 @@ func Default() Config {
 			IgnoreLoopback: true,
 			IgnoreLANIPv4:  true,
 			IgnoreLANIPv6:  true,
-			TrackLAN:       false,
+			TrackLAN:       true,
 		},
 		Filtering: FilteringConfig{
 			ExcludedApps: nil,

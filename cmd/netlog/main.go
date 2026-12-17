@@ -13,6 +13,7 @@ import (
 	"github.com/husam/netlog/internal/report"
 	"github.com/husam/netlog/internal/storage"
 	"github.com/spf13/cobra"
+	"golang.org/x/sys/unix"
 )
 
 var Version = "v1.0.0-dev"
@@ -157,6 +158,7 @@ func resolveFormatOptions(out io.Writer, opts *rootOptions, chart bool) report.F
 		RawBytes: opts.RawBytes,
 		Chart:    chart,
 		NoHeader: opts.NoHeader,
+		Color:    !resolveNoColor(out, opts),
 	}
 }
 
@@ -181,11 +183,21 @@ func openDB(cmd *cobra.Command, opts *rootOptions) (*storage.Store, error) {
 }
 
 type rangeOptions struct {
-	days  int
-	month string
-	from  string
-	to    string
-	last  string
+	days   int
+	month  string
+	from   string
+	to     string
+	last   string
+	period string
+	boot   bool
+}
+
+func currentBootTime(now time.Time) time.Time {
+	var si unix.Sysinfo_t
+	if err := unix.Sysinfo(&si); err != nil {
+		return time.Time{}
+	}
+	return storage.BootTimeFromUptime(now, int64(si.Uptime))
 }
 
 func registerRangeFlags(cmd *cobra.Command, r *rangeOptions, defaultDays int, withMonth bool) {
@@ -193,9 +205,12 @@ func registerRangeFlags(cmd *cobra.Command, r *rangeOptions, defaultDays int, wi
 	if withMonth {
 		cmd.Flags().StringVar(&r.month, "month", "", "report over a specific month (YYYY-MM)")
 	}
-	cmd.Flags().StringVar(&r.from, "from", "", "start date for custom range (YYYY-MM-DD)")
-	cmd.Flags().StringVar(&r.to, "to", "", "end date for custom range (YYYY-MM-DD)")
-	cmd.Flags().StringVar(&r.last, "last", "", "relative lookback duration (e.g. 24h, 7d, 30d)")
+	cmd.Flags().StringVar(&r.from, "from", "", "start date/time (YYYY-MM-DD, YYYY-MM-DD HH:MM, RFC3339, today, yesterday)")
+	cmd.Flags().StringVar(&r.to, "to", "", "end date/time (defaults to now if omitted with --from)")
+	cmd.Flags().StringVar(&r.last, "last", "", "relative lookback duration (e.g. 30m, 24h, 7d, 2w, 1mo, 1y)")
+	cmd.Flags().StringVar(&r.period, "period", "", "named period: today, yesterday, week, last-week, month, last-month, boot")
+	cmd.Flags().BoolVarP(&r.boot, "boot", "B", false, "report traffic since current device boot (shortcut for --period boot)")
+	_ = cmd.RegisterFlagCompletionFunc("period", completeFixedValues("today", "yesterday", "week", "last-week", "month", "last-month", "boot"))
 }
 
 func resolveReportPeriod(cmd *cobra.Command, nowFn func() time.Time, r rangeOptions, defaultDays int) (report.Period, error) {
@@ -203,28 +218,20 @@ func resolveReportPeriod(cmd *cobra.Command, nowFn func() time.Time, r rangeOpti
 	hasMonth := r.month != ""
 	hasRange := r.from != "" || r.to != ""
 	hasLast := r.last != ""
+	hasNamed := r.period != ""
+	hasBoot := r.boot
 
 	activeModes := 0
-	if hasDays {
-		activeModes++
-	}
-	if hasMonth {
-		activeModes++
-	}
-	if hasRange {
-		activeModes++
-	}
-	if hasLast {
-		activeModes++
+	for _, active := range []bool{hasDays, hasMonth, hasRange, hasLast, hasNamed, hasBoot} {
+		if active {
+			activeModes++
+		}
 	}
 	if activeModes > 1 {
-		if r.month != "" || cmd.Flags().Lookup("month") != nil {
-			return report.Period{}, usageErr(fmt.Errorf("specify only one of --days, --month, --last, or --from/--to"))
-		}
-		return report.Period{}, usageErr(fmt.Errorf("specify only one of --days, --last, or --from/--to"))
+		return report.Period{}, usageErr(fmt.Errorf("specify only one of --days, --month, --last, --period, --boot, or --from/--to"))
 	}
-	if (r.from != "") != (r.to != "") {
-		return report.Period{}, usageErr(fmt.Errorf("both --from and --to are required together"))
+	if r.to != "" && r.from == "" {
+		return report.Period{}, usageErr(fmt.Errorf("--to requires --from"))
 	}
 
 	now := nowFn()
@@ -242,8 +249,12 @@ func resolveReportPeriod(cmd *cobra.Command, nowFn func() time.Time, r rangeOpti
 		period, err = report.MonthPeriod(r.month, loc)
 	case hasLast:
 		period, err = report.LastPeriod(now, r.last)
+	case hasBoot:
+		period, err = report.NamedPeriod(now, "boot", currentBootTime(now))
+	case hasNamed:
+		period, err = report.NamedPeriod(now, r.period, currentBootTime(now))
 	default:
-		period, err = report.DateRangePeriod(r.from, r.to, loc)
+		period, err = report.FlexibleRangePeriod(r.from, r.to, now)
 	}
 	if err != nil {
 		return report.Period{}, usageErr(err)
@@ -253,7 +264,7 @@ func resolveReportPeriod(cmd *cobra.Command, nowFn func() time.Time, r rangeOpti
 
 func addFilterFlags(cmd *cobra.Command, f *filterOptions, withLimitAndSort bool) {
 	cmd.Flags().StringVarP(&f.Iface, "iface", "i", "", "filter by network interface name (e.g. wlan0, eth0)")
-	cmd.Flags().StringVarP(&f.Scope, "scope", "s", "wan", "traffic scope: wan, lan, or all")
+	cmd.Flags().StringVarP(&f.Scope, "scope", "s", "all", "traffic scope: all, wan, or lan")
 	cmd.Flags().StringVarP(&f.Proto, "proto", "p", "all", "protocol filter: all, tcp, or udp")
 	if withLimitAndSort {
 		cmd.Flags().IntVarP(&f.Limit, "limit", "n", 0, "limit number of top apps shown")
@@ -297,7 +308,7 @@ func NewRootCmd(now func() time.Time, out io.Writer) *cobra.Command {
 		SilenceUsage:               true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runToday(cmd, now, out, opts, filterOptions{
-				Scope:  "wan",
+				Scope:  "all",
 				Proto:  "all",
 				SortBy: "total",
 			}, false)
@@ -336,6 +347,9 @@ func NewRootCmd(now func() time.Time, out io.Writer) *cobra.Command {
 	appCmd := newAppCmd(now, out, opts)
 	appCmd.GroupID = groupReports
 
+	sessionsCmd := newSessionsCmd(now, out, opts)
+	sessionsCmd.GroupID = groupReports
+
 	statusCmd := newStatusCmd(out, opts)
 	statusCmd.GroupID = groupSystem
 
@@ -353,6 +367,7 @@ func NewRootCmd(now func() time.Time, out io.Writer) *cobra.Command {
 		todayCmd,
 		reportCmd,
 		appCmd,
+		sessionsCmd,
 		statusCmd,
 		doctorCmd,
 		completionCmd,

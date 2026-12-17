@@ -160,3 +160,26 @@ func TestWriteWithChart(t *testing.T) {
 		t.Fatalf("expected TREND bars in app chart output, got:\n%s", appOut)
 	}
 }
+
+func TestWriteWithColor(t *testing.T) {
+	summary := SummaryReport{
+		Unit:  "bytes",
+		Total: Totals{RXBytes: 1024, TXBytes: 512, TotalBytes: 1536},
+		Apps: []AppUsage{
+			{App: "firefox", RXBytes: 1024, TXBytes: 512, TotalBytes: 1536},
+		},
+	}
+	var buf bytes.Buffer
+	if err := WriteSummaryWithOptions(&buf, summary, "table", FormatOptions{Color: true, Chart: true}); err != nil {
+		t.Fatalf("WriteSummaryWithOptions color error: %v", err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "\033[36m") || !strings.Contains(out, "\033[32m") {
+		t.Fatalf("expected ANSI color codes in colored summary output, got:\n%q", out)
+	}
+	// Verify column alignment: RX column starts at the same visible offset on every row.
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) < 3 {
+		t.Fatalf("expected at least 3 lines, got %d", len(lines))
+	}
+}

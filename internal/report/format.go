@@ -8,7 +8,8 @@ import (
 	"math"
 	"strconv"
 	"strings"
-	"text/tabwriter"
+	"time"
+	"unicode/utf8"
 )
 
 // FormatOptions controls table/chart rendering flags for report writers.
@@ -16,6 +17,72 @@ type FormatOptions struct {
 	RawBytes bool
 	Chart    bool
 	NoHeader bool
+	Color    bool
+}
+
+func colorize(enabled bool, code, s string) string {
+	if !enabled || s == "" {
+		return s
+	}
+	return code + s + "\033[0m"
+}
+
+func visibleRuneLen(s string) int {
+	n := 0
+	for i := 0; i < len(s); {
+		if s[i] == '\033' && i+1 < len(s) && s[i+1] == '[' {
+			j := i + 2
+			for j < len(s) && ((s[j] >= '0' && s[j] <= '9') || s[j] == ';') {
+				j++
+			}
+			if j < len(s) && s[j] == 'm' {
+				i = j + 1
+				continue
+			}
+		}
+		_, size := utf8.DecodeRuneInString(s[i:])
+		n++
+		i += size
+	}
+	return n
+}
+
+func writeAlignedTable(w io.Writer, rows [][]string) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	cols := len(rows[0])
+	widths := make([]int, cols)
+	for _, row := range rows {
+		for c := 0; c < len(row) && c < cols; c++ {
+			if l := visibleRuneLen(row[c]); l > widths[c] {
+				widths[c] = l
+			}
+		}
+	}
+	for _, row := range rows {
+		for c := 0; c < len(row); c++ {
+			if c > 0 {
+				if _, err := io.WriteString(w, "  "); err != nil {
+					return err
+				}
+			}
+			if _, err := io.WriteString(w, row[c]); err != nil {
+				return err
+			}
+			if c < len(row)-1 {
+				if pad := widths[c] - visibleRuneLen(row[c]); pad > 0 {
+					if _, err := io.WriteString(w, strings.Repeat(" ", pad)); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		if _, err := io.WriteString(w, "\n"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func renderBar(value, max uint64, width int) string {
@@ -93,69 +160,71 @@ func WriteSummaryWithOptions(w io.Writer, rep SummaryReport, format string, opts
 			_, err := fmt.Fprintln(w, "No traffic data recorded for this period.")
 			return err
 		}
-		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+		var rows [][]string
 
 		if opts.Chart {
 			if !opts.NoHeader {
-				if _, err := fmt.Fprintln(tw, "APP\tRX\tTX\tTOTAL\tSHARE"); err != nil {
-					return err
-				}
+				rows = append(rows, []string{
+					colorize(opts.Color, "\033[1;37m", "APP"),
+					colorize(opts.Color, "\033[1;37m", "RX"),
+					colorize(opts.Color, "\033[1;37m", "TX"),
+					colorize(opts.Color, "\033[1;37m", "TOTAL"),
+					colorize(opts.Color, "\033[1;37m", "SHARE"),
+				})
 			}
 			for _, app := range rep.Apps {
 				pct := 0.0
 				if rep.Total.TotalBytes > 0 {
 					pct = (float64(app.TotalBytes) / float64(rep.Total.TotalBytes)) * 100.0
 				}
-				share := fmt.Sprintf("%s %5.1f%%", renderBar(app.TotalBytes, rep.Total.TotalBytes, 10), pct)
-				if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
+				bar := colorize(opts.Color, "\033[36m", renderBar(app.TotalBytes, rep.Total.TotalBytes, 10))
+				share := fmt.Sprintf("%s %5.1f%%", bar, pct)
+				rows = append(rows, []string{
 					app.App,
-					FormatBytes(app.RXBytes, opts.RawBytes),
-					FormatBytes(app.TXBytes, opts.RawBytes),
-					FormatBytes(app.TotalBytes, opts.RawBytes),
+					colorize(opts.Color, "\033[36m", FormatBytes(app.RXBytes, opts.RawBytes)),
+					colorize(opts.Color, "\033[32m", FormatBytes(app.TXBytes, opts.RawBytes)),
+					colorize(opts.Color, "\033[1m", FormatBytes(app.TotalBytes, opts.RawBytes)),
 					share,
-				); err != nil {
-					return err
-				}
+				})
 			}
 			totalPct := 0.0
 			if rep.Total.TotalBytes > 0 {
 				totalPct = 100.0
 			}
-			if _, err := fmt.Fprintf(tw, "TOTAL\t%s\t%s\t%s\t%s %5.1f%%\n",
-				FormatBytes(rep.Total.RXBytes, opts.RawBytes),
-				FormatBytes(rep.Total.TXBytes, opts.RawBytes),
-				FormatBytes(rep.Total.TotalBytes, opts.RawBytes),
-				renderBar(rep.Total.TotalBytes, rep.Total.TotalBytes, 10),
-				totalPct,
-			); err != nil {
-				return err
-			}
-			return tw.Flush()
+			totalBar := colorize(opts.Color, "\033[1;36m", renderBar(rep.Total.TotalBytes, rep.Total.TotalBytes, 10))
+			rows = append(rows, []string{
+				colorize(opts.Color, "\033[1m", "TOTAL"),
+				colorize(opts.Color, "\033[1;36m", FormatBytes(rep.Total.RXBytes, opts.RawBytes)),
+				colorize(opts.Color, "\033[1;32m", FormatBytes(rep.Total.TXBytes, opts.RawBytes)),
+				colorize(opts.Color, "\033[1;37m", FormatBytes(rep.Total.TotalBytes, opts.RawBytes)),
+				fmt.Sprintf("%s %5.1f%%", totalBar, totalPct),
+			})
+			return writeAlignedTable(w, rows)
 		}
 
 		if !opts.NoHeader {
-			if _, err := fmt.Fprintln(tw, "APP\tRX\tTX\tTOTAL"); err != nil {
-				return err
-			}
+			rows = append(rows, []string{
+				colorize(opts.Color, "\033[1;37m", "APP"),
+				colorize(opts.Color, "\033[1;37m", "RX"),
+				colorize(opts.Color, "\033[1;37m", "TX"),
+				colorize(opts.Color, "\033[1;37m", "TOTAL"),
+			})
 		}
 		for _, app := range rep.Apps {
-			if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n",
+			rows = append(rows, []string{
 				app.App,
-				FormatBytes(app.RXBytes, opts.RawBytes),
-				FormatBytes(app.TXBytes, opts.RawBytes),
-				FormatBytes(app.TotalBytes, opts.RawBytes),
-			); err != nil {
-				return err
-			}
+				colorize(opts.Color, "\033[36m", FormatBytes(app.RXBytes, opts.RawBytes)),
+				colorize(opts.Color, "\033[32m", FormatBytes(app.TXBytes, opts.RawBytes)),
+				colorize(opts.Color, "\033[1m", FormatBytes(app.TotalBytes, opts.RawBytes)),
+			})
 		}
-		if _, err := fmt.Fprintf(tw, "TOTAL\t%s\t%s\t%s\n",
-			FormatBytes(rep.Total.RXBytes, opts.RawBytes),
-			FormatBytes(rep.Total.TXBytes, opts.RawBytes),
-			FormatBytes(rep.Total.TotalBytes, opts.RawBytes),
-		); err != nil {
-			return err
-		}
-		return tw.Flush()
+		rows = append(rows, []string{
+			colorize(opts.Color, "\033[1m", "TOTAL"),
+			colorize(opts.Color, "\033[1;36m", FormatBytes(rep.Total.RXBytes, opts.RawBytes)),
+			colorize(opts.Color, "\033[1;32m", FormatBytes(rep.Total.TXBytes, opts.RawBytes)),
+			colorize(opts.Color, "\033[1;37m", FormatBytes(rep.Total.TotalBytes, opts.RawBytes)),
+		})
+		return writeAlignedTable(w, rows)
 
 	default:
 		return fmt.Errorf("invalid format %q: must be table, json, or csv", format)
@@ -204,7 +273,7 @@ func WriteAppWithOptions(w io.Writer, rep AppReport, format string, opts FormatO
 			_, err := fmt.Fprintf(w, "No traffic data recorded for application %q in this period.\n", rep.App)
 			return err
 		}
-		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+		var rows [][]string
 
 		var maxPt uint64
 		if opts.Chart {
@@ -214,70 +283,89 @@ func WriteAppWithOptions(w io.Writer, rep AppReport, format string, opts FormatO
 				}
 			}
 			if !opts.NoHeader {
-				if _, err := fmt.Fprintln(tw, "TIMESTAMP\tRX\tTX\tTOTAL\tTREND"); err != nil {
-					return err
-				}
+				rows = append(rows, []string{
+					colorize(opts.Color, "\033[1;37m", "TIMESTAMP"),
+					colorize(opts.Color, "\033[1;37m", "RX"),
+					colorize(opts.Color, "\033[1;37m", "TX"),
+					colorize(opts.Color, "\033[1;37m", "TOTAL"),
+					colorize(opts.Color, "\033[1;37m", "TREND"),
+				})
 			}
 		} else {
 			if !opts.NoHeader {
-				if _, err := fmt.Fprintln(tw, "TIMESTAMP\tRX\tTX\tTOTAL"); err != nil {
-					return err
-				}
+				rows = append(rows, []string{
+					colorize(opts.Color, "\033[1;37m", "TIMESTAMP"),
+					colorize(opts.Color, "\033[1;37m", "RX"),
+					colorize(opts.Color, "\033[1;37m", "TX"),
+					colorize(opts.Color, "\033[1;37m", "TOTAL"),
+				})
 			}
 		}
 		for _, pt := range rep.Points {
-			tsStr := pt.Timestamp.Format("2006-01-02 15:04:05")
-			if rep.GroupBy == "day" {
-				tsStr = pt.Timestamp.Format("2006-01-02")
-			}
+			tsStr := formatTimelineTimestamp(pt.Timestamp, rep.GroupBy)
 			if opts.Chart {
-				if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
+				rows = append(rows, []string{
 					tsStr,
-					FormatBytes(pt.RXBytes, opts.RawBytes),
-					FormatBytes(pt.TXBytes, opts.RawBytes),
-					FormatBytes(pt.TotalBytes, opts.RawBytes),
-					renderBar(pt.TotalBytes, maxPt, 10),
-				); err != nil {
-					return err
-				}
+					colorize(opts.Color, "\033[36m", FormatBytes(pt.RXBytes, opts.RawBytes)),
+					colorize(opts.Color, "\033[32m", FormatBytes(pt.TXBytes, opts.RawBytes)),
+					colorize(opts.Color, "\033[1m", FormatBytes(pt.TotalBytes, opts.RawBytes)),
+					colorize(opts.Color, "\033[36m", renderBar(pt.TotalBytes, maxPt, 10)),
+				})
 				continue
 			}
-			if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n",
+			rows = append(rows, []string{
 				tsStr,
-				FormatBytes(pt.RXBytes, opts.RawBytes),
-				FormatBytes(pt.TXBytes, opts.RawBytes),
-				FormatBytes(pt.TotalBytes, opts.RawBytes),
-			); err != nil {
-				return err
-			}
+				colorize(opts.Color, "\033[36m", FormatBytes(pt.RXBytes, opts.RawBytes)),
+				colorize(opts.Color, "\033[32m", FormatBytes(pt.TXBytes, opts.RawBytes)),
+				colorize(opts.Color, "\033[1m", FormatBytes(pt.TotalBytes, opts.RawBytes)),
+			})
 		}
 		if opts.Chart {
-			if _, err := fmt.Fprintf(tw, "TOTAL\t%s\t%s\t%s\t\n",
-				FormatBytes(rep.Total.RXBytes, opts.RawBytes),
-				FormatBytes(rep.Total.TXBytes, opts.RawBytes),
-				FormatBytes(rep.Total.TotalBytes, opts.RawBytes),
-			); err != nil {
-				return err
-			}
-			return tw.Flush()
+			rows = append(rows, []string{
+				colorize(opts.Color, "\033[1m", "TOTAL"),
+				colorize(opts.Color, "\033[1;36m", FormatBytes(rep.Total.RXBytes, opts.RawBytes)),
+				colorize(opts.Color, "\033[1;32m", FormatBytes(rep.Total.TXBytes, opts.RawBytes)),
+				colorize(opts.Color, "\033[1;37m", FormatBytes(rep.Total.TotalBytes, opts.RawBytes)),
+				"",
+			})
+			return writeAlignedTable(w, rows)
 		}
-		if _, err := fmt.Fprintf(tw, "TOTAL\t%s\t%s\t%s\n",
-			FormatBytes(rep.Total.RXBytes, opts.RawBytes),
-			FormatBytes(rep.Total.TXBytes, opts.RawBytes),
-			FormatBytes(rep.Total.TotalBytes, opts.RawBytes),
-		); err != nil {
-			return err
-		}
-		return tw.Flush()
+		rows = append(rows, []string{
+			colorize(opts.Color, "\033[1m", "TOTAL"),
+			colorize(opts.Color, "\033[1;36m", FormatBytes(rep.Total.RXBytes, opts.RawBytes)),
+			colorize(opts.Color, "\033[1;32m", FormatBytes(rep.Total.TXBytes, opts.RawBytes)),
+			colorize(opts.Color, "\033[1;37m", FormatBytes(rep.Total.TotalBytes, opts.RawBytes)),
+		})
+		return writeAlignedTable(w, rows)
 
 	default:
 		return fmt.Errorf("invalid format %q: must be table, json, or csv", format)
 	}
 }
 
-func timeFormat(groupBy string) string {
-	if groupBy == "day" {
-		return "2006-01-02"
+func formatTimelineTimestamp(t time.Time, groupBy string) string {
+	switch groupBy {
+	case "day":
+		return t.Format("2006-01-02")
+	case "week":
+		_, wk := t.ISOWeek()
+		return fmt.Sprintf("%s (W%02d)", t.Format("2006-01-02"), wk)
+	case "month":
+		return t.Format("2006-01")
+	default:
+		return t.Format("2006-01-02 15:04:05")
 	}
-	return "2006-01-02T15:04:05Z07:00"
+}
+
+func timeFormat(groupBy string) string {
+	switch groupBy {
+	case "day":
+		return "2006-01-02"
+	case "week":
+		return "2006-01-02"
+	case "month":
+		return "2006-01"
+	default:
+		return "2006-01-02T15:04:05Z07:00"
+	}
 }

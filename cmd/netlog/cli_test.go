@@ -558,3 +558,50 @@ func TestLiveTUI_KeyboardShortcuts(t *testing.T) {
 		}
 	}
 }
+
+func TestCLI_SessionsAndTimeUnits(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "netlog.db")
+	store, err := storage.OpenWrite(dbPath)
+	if err != nil {
+		t.Fatalf("OpenWrite: %v", err)
+	}
+	now := time.Now()
+	hourTS := storage.HourBucket(now)
+	if err := store.UpsertBatch(context.Background(), []storage.TrafficRecord{
+		{HourTS: hourTS, AppName: "firefox", Iface: "wlan0", IsLAN: false, Proto: "tcp", RXBytes: 4000, TXBytes: 1000},
+	}); err != nil {
+		t.Fatalf("UpsertBatch: %v", err)
+	}
+	if err := store.UpsertBootSession(context.Background(), "test-boot-1", now.Add(-1*time.Hour).Unix(), now.Unix()); err != nil {
+		t.Fatalf("UpsertBootSession: %v", err)
+	}
+	_ = store.Close()
+
+	var out bytes.Buffer
+	cmd := NewRootCmd(time.Now, &out)
+	cmd.SetArgs([]string{"sessions", "--db", dbPath, "-f", "json"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("sessions failed: %v", err)
+	}
+	var sessions []bootSessionSummary
+	if err := json.Unmarshal(out.Bytes(), &sessions); err != nil {
+		t.Fatalf("unmarshal sessions: %v", err)
+	}
+	if len(sessions) == 0 {
+		t.Fatalf("expected at least 1 boot session")
+	}
+
+	out.Reset()
+	cmd = NewRootCmd(time.Now, &out)
+	cmd.SetArgs([]string{"report", "--db", dbPath, "--boot", "-f", "json"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("report --boot failed: %v", err)
+	}
+
+	out.Reset()
+	cmd = NewRootCmd(time.Now, &out)
+	cmd.SetArgs([]string{"app", "firefox", "--db", dbPath, "--by", "week", "--last", "2w", "-f", "json"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("app --by week --last 2w failed: %v", err)
+	}
+}

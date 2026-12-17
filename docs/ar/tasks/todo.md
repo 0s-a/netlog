@@ -1,6 +1,6 @@
 # قائمة مهام التنفيذ: مشروع `netlog` (v1.0)
 
-> المرجع: [PRD.md](file:///mnt/date/my_project/netlog/PRD.md) | [REQUIREMENTS.md](file:///mnt/date/my_project/netlog/REQUIREMENTS.md) | [SPEC.md](file:///mnt/date/my_project/netlog/SPEC.md) | [plan.md](file:///mnt/date/my_project/netlog/tasks/plan.md)
+> المرجع: [PRD.md](../PRD.md) | [REQUIREMENTS.md](../REQUIREMENTS.md) | [SPEC.md](../SPEC.md) | [plan.md](plan.md)
 
 ---
 

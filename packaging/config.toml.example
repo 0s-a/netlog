@@ -14,7 +14,7 @@ ignore_lan_ipv4 = true
 # Ignore IPv6 ULA (fc00::/7) and Link-Local (fe80::/10)
 ignore_lan_ipv6 = true
 # Track LAN traffic separately instead of ignoring it
-track_lan = false
+track_lan = true
 
 [filtering]
 # Process/application names to exclude from tracking

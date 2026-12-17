@@ -61,10 +61,26 @@ func newDoctorCmd(out io.Writer, opts *rootOptions) *cobra.Command {
 				return nil
 			}
 
+			useColor := !resolveNoColor(out, opts)
 			for _, c := range rep.Checks {
-				fmt.Fprintf(out, "[%s] %-16s %s\n", c.Status, c.Name, c.Details)
+				status := c.Status
+				if useColor {
+					switch c.Status {
+					case "PASS":
+						status = "\033[32mPASS\033[0m"
+					case "WARN":
+						status = "\033[33mWARN\033[0m"
+					case "FAIL":
+						status = "\033[31mFAIL\033[0m"
+					}
+				}
+				fmt.Fprintf(out, "[%s] %-16s %s\n", status, c.Name, c.Details)
 				if c.Hint != "" {
-					fmt.Fprintf(out, "       hint: %s\n", c.Hint)
+					if useColor {
+						fmt.Fprintf(out, "       \033[36mhint:\033[0m %s\n", c.Hint)
+					} else {
+						fmt.Fprintf(out, "       hint: %s\n", c.Hint)
+					}
 				}
 			}
 			fmt.Fprintf(out, "\nSummary: %d failures, %d warnings\n", rep.Failures, rep.Warnings)

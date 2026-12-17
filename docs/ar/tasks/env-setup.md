@@ -1,6 +1,6 @@
 # خطة تجهيز بيئة التطوير والاختبار: مشروع `netlog`
 
-> المرجع: [SPEC.md](file:///mnt/date/my_project/netlog/SPEC.md) | [plan.md](file:///mnt/date/my_project/netlog/tasks/plan.md) | [todo.md](file:///mnt/date/my_project/netlog/tasks/todo.md)
+> المرجع: [SPEC.md](../SPEC.md) | [plan.md](plan.md) | [todo.md](todo.md)
 
 ---
 

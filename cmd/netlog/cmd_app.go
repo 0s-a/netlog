@@ -50,8 +50,10 @@ func newAppCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobra.
 				return err
 			}
 
-			if by != "hour" && by != "day" {
-				return usageErr(fmt.Errorf("--by must be 'hour' or 'day', got %q", by))
+			switch by {
+			case "hour", "day", "week", "month":
+			default:
+				return usageErr(fmt.Errorf("--by must be 'hour', 'day', 'week', or 'month', got %q", by))
 			}
 
 			period, err := resolveReportPeriod(cmd, nowFn, r, 7)
@@ -75,10 +77,10 @@ func newAppCmd(nowFn func() time.Time, out io.Writer, opts *rootOptions) *cobra.
 	}
 
 	registerRangeFlags(cmd, &r, 7, false)
-	cmd.Flags().StringVar(&by, "by", "day", "grouping interval ('hour' or 'day')")
+	cmd.Flags().StringVar(&by, "by", "day", "grouping interval ('hour', 'day', 'week', or 'month')")
 	addFilterFlags(cmd, &f, false)
 	cmd.Flags().BoolVarP(&chart, "chart", "c", false, "include trend bars in table output")
-	_ = cmd.RegisterFlagCompletionFunc("by", completeFixedValues("hour", "day"))
+	_ = cmd.RegisterFlagCompletionFunc("by", completeFixedValues("hour", "day", "week", "month"))
 
 	return cmd
 }

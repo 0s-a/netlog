@@ -29,5 +29,8 @@ func (s *Store) PruneOlderThan(ctx context.Context, cutoff time.Time) (int64, er
 	if err != nil {
 		return n, fmt.Errorf("prune daily rows affected: %w", err)
 	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM boot_sessions WHERE last_seen_ts < ?`, cutoffTS); err != nil {
+		return n + nDaily, fmt.Errorf("prune boot sessions older than %d: %w", cutoffTS, err)
+	}
 	return n + nDaily, nil
 }

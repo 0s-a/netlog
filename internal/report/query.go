@@ -61,6 +61,13 @@ func endOfDay(t time.Time) time.Time {
 	return time.Date(t.Year(), t.Month(), t.Day(), 23, 59, 59, 0, loc)
 }
 
+func startOfWeek(t time.Time) time.Time {
+	loc := t.Location()
+	offset := (int(t.Weekday()) + 6) % 7 // Monday = 0, Sunday = 6
+	d := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, loc)
+	return d.AddDate(0, 0, -offset)
+}
+
 func TodayPeriod(now time.Time) Period {
 	return Period{From: startOfDay(now), To: endOfDay(now)}
 }
@@ -84,40 +91,139 @@ func MonthPeriod(ym string, loc *time.Location) (Period, error) {
 	return Period{From: from, To: to}, nil
 }
 
+func parseFlexibleTime(s string, now time.Time, isEnd bool) (time.Time, bool, error) {
+	s = strings.TrimSpace(s)
+	loc := now.Location()
+	switch strings.ToLower(s) {
+	case "today":
+		if isEnd {
+			return endOfDay(now), false, nil
+		}
+		return startOfDay(now), false, nil
+	case "yesterday":
+		y := now.AddDate(0, 0, -1)
+		if isEnd {
+			return endOfDay(y), false, nil
+		}
+		return startOfDay(y), false, nil
+	}
+	for _, layout := range []string{time.RFC3339, "2006-01-02T15:04:05", "2006-01-02 15:04:05", "2006-01-02T15:04", "2006-01-02 15:04"} {
+		if t, err := time.ParseInLocation(layout, s, loc); err == nil {
+			return t, true, nil
+		}
+	}
+	if d, err := time.ParseInLocation("2006-01-02", s, loc); err == nil {
+		if isEnd {
+			return endOfDay(d), false, nil
+		}
+		return startOfDay(d), false, nil
+	}
+	return time.Time{}, false, fmt.Errorf("invalid date/time %q (expected YYYY-MM-DD, YYYY-MM-DD HH:MM, RFC3339, today, or yesterday)", s)
+}
+
 func DateRangePeriod(fromStr, toStr string, loc *time.Location) (Period, error) {
-	fromT, err := time.ParseInLocation("2006-01-02", fromStr, loc)
-	if err != nil {
-		return Period{}, fmt.Errorf("invalid from date %q: %w", fromStr, err)
+	return FlexibleRangePeriod(fromStr, toStr, time.Now().In(loc))
+}
+
+// FlexibleRangePeriod parses --from and optional --to into a Period.
+// When toStr is empty, To defaults to now.
+func FlexibleRangePeriod(fromStr, toStr string, now time.Time) (Period, error) {
+	if strings.TrimSpace(fromStr) == "" {
+		return Period{}, fmt.Errorf("from date cannot be empty")
 	}
-	toT, err := time.ParseInLocation("2006-01-02", toStr, loc)
+	from, _, err := parseFlexibleTime(fromStr, now, false)
 	if err != nil {
-		return Period{}, fmt.Errorf("invalid to date %q: %w", toStr, err)
+		return Period{}, fmt.Errorf("invalid from: %w", err)
 	}
-	from := time.Date(fromT.Year(), fromT.Month(), fromT.Day(), 0, 0, 0, 0, loc)
-	to := time.Date(toT.Year(), toT.Month(), toT.Day(), 23, 59, 59, 0, loc)
+	to := now
+	if strings.TrimSpace(toStr) != "" {
+		to, _, err = parseFlexibleTime(toStr, now, true)
+		if err != nil {
+			return Period{}, fmt.Errorf("invalid to: %w", err)
+		}
+	}
 	if to.Before(from) {
-		return Period{}, fmt.Errorf("to date %s cannot be before from date %s", toStr, fromStr)
+		return Period{}, fmt.Errorf("to time %s cannot be before from time %s", to.Format(time.RFC3339), from.Format(time.RFC3339))
 	}
 	return Period{From: from, To: to}, nil
 }
 
-// LastPeriod parses a relative duration like "24h" or "7d" into a Period ending at now.
+// NamedPeriod resolves human-friendly period names: today, yesterday, week/this-week,
+// last-week, month/this-month, last-month, and boot.
+func NamedPeriod(now time.Time, name string, bootTime time.Time) (Period, error) {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "today":
+		return TodayPeriod(now), nil
+	case "yesterday":
+		y := now.AddDate(0, 0, -1)
+		return Period{From: startOfDay(y), To: endOfDay(y)}, nil
+	case "week", "this-week":
+		return Period{From: startOfWeek(now), To: endOfDay(now)}, nil
+	case "last-week":
+		thisWeek := startOfWeek(now)
+		lastWeek := thisWeek.AddDate(0, 0, -7)
+		return Period{From: lastWeek, To: thisWeek.Add(-time.Second)}, nil
+	case "month", "this-month":
+		from := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
+		return Period{From: from, To: endOfDay(now)}, nil
+	case "last-month":
+		thisMonth := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
+		lastMonth := thisMonth.AddDate(0, -1, 0)
+		return Period{From: lastMonth, To: thisMonth.Add(-time.Second)}, nil
+	case "boot":
+		if bootTime.IsZero() {
+			return Period{}, fmt.Errorf("boot time is unavailable")
+		}
+		if bootTime.After(now) {
+			bootTime = now
+		}
+		return Period{From: bootTime, To: now}, nil
+	default:
+		return Period{}, fmt.Errorf("invalid --period %q: must be today, yesterday, week, last-week, month, last-month, or boot", name)
+	}
+}
+
+// LastPeriod parses a relative duration like "30m", "24h", "7d", "2w", "3mo", or "1y" into a Period ending at now.
 func LastPeriod(now time.Time, expr string) (Period, error) {
 	expr = strings.TrimSpace(strings.ToLower(expr))
 	if expr == "" {
 		return Period{}, fmt.Errorf("last duration cannot be empty")
 	}
+	if strings.HasSuffix(expr, "mo") {
+		nStr := strings.TrimSuffix(expr, "mo")
+		n, err := strconv.Atoi(nStr)
+		if err != nil || n <= 0 {
+			return Period{}, fmt.Errorf("invalid --last duration %q: expected e.g. 30m, 24h, 7d, 2w, 1mo, 1y", expr)
+		}
+		return Period{From: startOfDay(now.AddDate(0, -n, 0)), To: endOfDay(now)}, nil
+	}
+	if strings.HasSuffix(expr, "y") {
+		nStr := strings.TrimSuffix(expr, "y")
+		n, err := strconv.Atoi(nStr)
+		if err != nil || n <= 0 {
+			return Period{}, fmt.Errorf("invalid --last duration %q: expected e.g. 30m, 24h, 7d, 2w, 1mo, 1y", expr)
+		}
+		return Period{From: startOfDay(now.AddDate(-n, 0, 0)), To: endOfDay(now)}, nil
+	}
+	if strings.HasSuffix(expr, "w") {
+		nStr := strings.TrimSuffix(expr, "w")
+		n, err := strconv.Atoi(nStr)
+		if err != nil || n <= 0 {
+			return Period{}, fmt.Errorf("invalid --last duration %q: expected e.g. 30m, 24h, 7d, 2w, 1mo, 1y", expr)
+		}
+		return DaysPeriod(now, n*7)
+	}
 	if strings.HasSuffix(expr, "d") {
 		nStr := strings.TrimSuffix(expr, "d")
 		n, err := strconv.Atoi(nStr)
 		if err != nil || n <= 0 {
-			return Period{}, fmt.Errorf("invalid --last duration %q: expected e.g. 24h, 7d, 30d", expr)
+			return Period{}, fmt.Errorf("invalid --last duration %q: expected e.g. 30m, 24h, 7d, 2w, 1mo, 1y", expr)
 		}
 		return DaysPeriod(now, n)
 	}
 	d, err := time.ParseDuration(expr)
 	if err != nil || d <= 0 {
-		return Period{}, fmt.Errorf("invalid --last duration %q: expected e.g. 24h, 7d, 30d", expr)
+		return Period{}, fmt.Errorf("invalid --last duration %q: expected e.g. 30m, 24h, 7d, 2w, 1mo, 1y", expr)
 	}
 	return Period{From: now.Add(-d), To: now}, nil
 }
@@ -350,8 +456,10 @@ func QueryApp(ctx context.Context, db *sql.DB, appName string, p Period, groupBy
 }
 
 func QueryAppWithFilters(ctx context.Context, db *sql.DB, appName string, p Period, groupBy string, iface, scope, proto string) (AppReport, error) {
-	if groupBy != "hour" && groupBy != "day" {
-		return AppReport{}, fmt.Errorf("invalid groupBy %q: must be 'hour' or 'day'", groupBy)
+	switch groupBy {
+	case "hour", "day", "week", "month":
+	default:
+		return AppReport{}, fmt.Errorf("invalid groupBy %q: must be 'hour', 'day', 'week', or 'month'", groupBy)
 	}
 	scopeClause, scopeArgs, err := resolveScopeFilter(scope)
 	if err != nil {
@@ -401,10 +509,15 @@ func QueryAppWithFilters(ctx context.Context, db *sql.DB, appName string, p Peri
 
 		t := time.Unix(hourTS, 0).In(loc)
 		var bTime time.Time
-		if groupBy == "hour" {
+		switch groupBy {
+		case "hour":
 			bTime = t
-		} else {
-			bTime = time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, loc)
+		case "day":
+			bTime = startOfDay(t)
+		case "week":
+			bTime = startOfWeek(t)
+		case "month":
+			bTime = time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, loc)
 		}
 
 		bk := bucketKey{sec: bTime.Unix()}

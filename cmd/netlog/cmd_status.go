@@ -76,23 +76,49 @@ func newStatusCmd(out io.Writer, opts *rootOptions) *cobra.Command {
 				return nil
 			}
 
+			useColor := !resolveNoColor(out, opts)
+			c := func(code, s string) string {
+				if !useColor {
+					return s
+				}
+				return code + s + "\033[0m"
+			}
+
 			fmt.Fprintf(out, "Daemon:         ")
 			if rep.Daemon.Running {
-				fmt.Fprintf(out, "running (pid=%d, uptime=%ds, live_clients=%d)\n",
-					rep.Daemon.PID, rep.Daemon.UptimeSec, rep.Daemon.LiveClients)
+				fmt.Fprintf(out, "%s\n", c("\033[32m", fmt.Sprintf("running (pid=%d, uptime=%ds, live_clients=%d)",
+					rep.Daemon.PID, rep.Daemon.UptimeSec, rep.Daemon.LiveClients)))
 			} else {
-				fmt.Fprintf(out, "unreachable (%s)\n", rep.SocketErr)
+				fmt.Fprintf(out, "%s\n", c("\033[31m", fmt.Sprintf("unreachable (%s)", rep.SocketErr)))
 			}
 			if rep.Daemon.LastFlushAt != nil {
 				fmt.Fprintf(out, "Last Flush:     %s\n", rep.Daemon.LastFlushAt.Local().Format(time.RFC3339))
 			} else {
-				fmt.Fprintf(out, "Last Flush:     none\n")
+				fmt.Fprintf(out, "Last Flush:     %s\n", c("\033[90m", "none"))
 			}
-			fmt.Fprintf(out, "Map Full Drops: %d\n", rep.Daemon.MapFullDrops)
-			fmt.Fprintf(out, "Kernel BTF:     %v\n", rep.BTFAvailable)
+			dropsStr := fmt.Sprintf("%d", rep.Daemon.MapFullDrops)
+			if rep.Daemon.MapFullDrops > 0 {
+				dropsStr = c("\033[33m", dropsStr)
+			} else {
+				dropsStr = c("\033[32m", dropsStr)
+			}
+			fmt.Fprintf(out, "Map Full Drops: %s\n", dropsStr)
+			btfStr := fmt.Sprintf("%v", rep.BTFAvailable)
+			if rep.BTFAvailable {
+				btfStr = c("\033[32m", btfStr)
+			} else {
+				btfStr = c("\033[31m", btfStr)
+			}
+			fmt.Fprintf(out, "Kernel BTF:     %s\n", btfStr)
 			fmt.Fprintf(out, "Database:       %s (%d bytes, WAL %d bytes)\n",
 				rep.DBPath, rep.DBSizeBytes, rep.WALSizeBytes)
-			fmt.Fprintf(out, "Group 'netlog': %v\n", rep.InNetlogGrp)
+			grpStr := fmt.Sprintf("%v", rep.InNetlogGrp)
+			if rep.InNetlogGrp {
+				grpStr = c("\033[32m", grpStr)
+			} else {
+				grpStr = c("\033[33m", grpStr)
+			}
+			fmt.Fprintf(out, "Group 'netlog': %s\n", grpStr)
 			if !rep.Daemon.Running {
 				return daemonErr(fmt.Errorf("netlogd is unreachable (%s)", rep.SocketErr))
 			}

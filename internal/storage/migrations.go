@@ -179,6 +179,18 @@ CREATE INDEX IF NOT EXISTS idx_traffic_daily_iface_day ON traffic_daily (iface, 
 CREATE INDEX IF NOT EXISTS idx_traffic_daily_app ON traffic_daily (app_name, day_ts);
 `,
 	},
+	{
+		version: 7,
+		sql: `
+CREATE TABLE IF NOT EXISTS boot_sessions (
+	boot_id      TEXT PRIMARY KEY,
+	boot_ts      INTEGER NOT NULL,
+	last_seen_ts INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_boot_sessions_ts ON boot_sessions (boot_ts DESC);
+`,
+	},
 }
 
 func applyMigrations(ctx context.Context, db *sql.DB) error {

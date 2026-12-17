@@ -200,8 +200,8 @@ func TestUpsertBatch_SeparatesLANAndWAN(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SchemaVersion: %v", err)
 	}
-	if ver != 6 {
-		t.Fatalf("expected schema version 6, got %d", ver)
+	if ver != 7 {
+		t.Fatalf("expected schema version 7, got %d", ver)
 	}
 
 	hour := storage.HourBucket(time.Now().UTC())

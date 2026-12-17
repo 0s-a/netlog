@@ -25,6 +25,9 @@ func TestDefaultConfig(t *testing.T) {
 	if !cfg.Network.IgnoreLoopback || !cfg.Network.IgnoreLANIPv4 || !cfg.Network.IgnoreLANIPv6 {
 		t.Fatalf("expected all local network ignores to default to true: %+v", cfg.Network)
 	}
+	if !cfg.Network.TrackLAN {
+		t.Fatalf("expected TrackLAN to default to true: %+v", cfg.Network)
+	}
 }
 
 func TestLoadMergesWithDefaults(t *testing.T) {

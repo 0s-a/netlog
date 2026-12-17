@@ -251,3 +251,69 @@ func TestQueryProtoFiltering(t *testing.T) {
 		t.Fatal("expected error for invalid proto")
 	}
 }
+
+func TestTimeUnitsAndNamedPeriods(t *testing.T) {
+	loc := time.UTC
+	now := time.Date(2026, 12, 17, 14, 30, 0, 0, loc) // Thursday
+	boot := now.Add(-2 * time.Hour)
+
+	if _, err := LastPeriod(now, "30m"); err != nil {
+		t.Fatalf("LastPeriod 30m: %v", err)
+	}
+	pWeek, err := LastPeriod(now, "2w")
+	if err != nil {
+		t.Fatalf("LastPeriod 2w: %v", err)
+	}
+	if pWeek.From.Format("2006-01-02") != "2026-12-04" {
+		t.Fatalf("expected 2w from 2026-12-04, got %s", pWeek.From.Format("2006-01-02"))
+	}
+	if _, err := LastPeriod(now, "3mo"); err != nil {
+		t.Fatalf("LastPeriod 3mo: %v", err)
+	}
+	if _, err := LastPeriod(now, "1y"); err != nil {
+		t.Fatalf("LastPeriod 1y: %v", err)
+	}
+
+	pBoot, err := NamedPeriod(now, "boot", boot)
+	if err != nil {
+		t.Fatalf("NamedPeriod boot: %v", err)
+	}
+	if !pBoot.From.Equal(boot) || !pBoot.To.Equal(now) {
+		t.Fatalf("unexpected boot period: %+v", pBoot)
+	}
+
+	pFlex, err := FlexibleRangePeriod("yesterday", "", now)
+	if err != nil {
+		t.Fatalf("FlexibleRangePeriod open-ended: %v", err)
+	}
+	if pFlex.From.Format("2006-01-02") != "2026-12-16" || !pFlex.To.Equal(now) {
+		t.Fatalf("unexpected flexible range: %+v", pFlex)
+	}
+
+	db := setupTestDB(t)
+	defer db.Close()
+	ctx := context.Background()
+	h1 := time.Date(2026, 12, 7, 10, 0, 0, 0, loc).Unix()  // week of 2026-12-07
+	h2 := time.Date(2026, 12, 17, 10, 0, 0, 0, loc).Unix() // week of 2026-12-14
+	if _, err := db.Exec(`INSERT INTO traffic_hourly (hour_ts, app_name, iface, is_lan, proto, rx_bytes, tx_bytes) VALUES
+		(?, 'firefox', 'wlan0', 0, 'tcp', 1000, 100),
+		(?, 'firefox', 'wlan0', 0, 'tcp', 2000, 200)`, h1, h2); err != nil {
+		t.Fatal(err)
+	}
+
+	appWeek, err := QueryAppWithFilters(ctx, db, "firefox", Period{From: time.Date(2026, 12, 1, 0, 0, 0, 0, loc), To: now}, "week", "", "all", "all")
+	if err != nil {
+		t.Fatalf("QueryAppWithFilters week: %v", err)
+	}
+	if len(appWeek.Points) != 2 {
+		t.Fatalf("expected 2 weekly points, got %d", len(appWeek.Points))
+	}
+
+	appMonth, err := QueryAppWithFilters(ctx, db, "firefox", Period{From: time.Date(2026, 12, 1, 0, 0, 0, 0, loc), To: now}, "month", "", "all", "all")
+	if err != nil {
+		t.Fatalf("QueryAppWithFilters month: %v", err)
+	}
+	if len(appMonth.Points) != 1 || appMonth.Points[0].TotalBytes != 3300 {
+		t.Fatalf("expected 1 monthly point with 3300 bytes, got %+v", appMonth.Points)
+	}
+}

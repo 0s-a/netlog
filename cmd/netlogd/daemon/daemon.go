@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/husam/netlog/internal/config"
 	"github.com/husam/netlog/internal/ipc"
 	"github.com/husam/netlog/internal/storage"
+	"golang.org/x/sys/unix"
 )
 
 // TrafficSource defines the interface for draining traffic statistics.
@@ -29,6 +31,11 @@ type TrafficSink interface {
 	UpsertBatch(ctx context.Context, records []storage.TrafficRecord) error
 	PruneOlderThan(ctx context.Context, cutoff time.Time) (int64, error)
 	Close() error
+}
+
+// BootSessionRecorder is optionally implemented by TrafficSink to record device boot sessions.
+type BootSessionRecorder interface {
+	UpsertBootSession(ctx context.Context, bootID string, bootTS, lastSeenTS int64) error
 }
 
 const maxPendingEntries = 8192
@@ -137,6 +144,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 	flushTicker := time.NewTicker(d.flushInterval)
 	defer flushTicker.Stop()
+
+	d.recordBootSession(ctx, d.now())
 
 	pruneTicker := time.NewTicker(24 * time.Hour)
 	defer pruneTicker.Stop()
@@ -296,7 +305,38 @@ func (d *Daemon) flushOnce(ctx context.Context) error {
 	t := now
 	d.lastFlushAt = &t
 	d.mu.Unlock()
+	d.recordBootSession(ctx, now)
 	return nil
+}
+
+func (d *Daemon) recordBootSession(ctx context.Context, now time.Time) {
+	rec, ok := d.sink.(BootSessionRecorder)
+	if !ok {
+		return
+	}
+	bootID, bootTS := readCurrentBootInfo(now)
+	if bootID == "" || bootTS <= 0 {
+		return
+	}
+	if err := rec.UpsertBootSession(ctx, bootID, bootTS, now.Unix()); err != nil {
+		d.logger.Error("record boot session failed", "err", err)
+	}
+}
+
+func readCurrentBootInfo(now time.Time) (string, int64) {
+	raw, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return "", 0
+	}
+	bootID := strings.TrimSpace(string(raw))
+	if bootID == "" {
+		return "", 0
+	}
+	var si unix.Sysinfo_t
+	if err := unix.Sysinfo(&si); err != nil {
+		return "", 0
+	}
+	return bootID, storage.BootTimeFromUptime(now, int64(si.Uptime)).Unix()
 }
 
 func (d *Daemon) pruneOnce(ctx context.Context) {

@@ -1,6 +1,6 @@
 # المواصفة الفنية والمعمارية: أداة `netlog` (v1.0 - CLI Edition)
 
-هذه الوثيقة هي المرجع الهندسي الموحد الناتج عن تحليل ومراجعة كل من [PRD.md](file:///mnt/date/my_project/netlog/PRD.md) و [REQUIREMENTS.md](file:///mnt/date/my_project/netlog/REQUIREMENTS.md)، وتُعد نقطة التحقق قبل بدء التنفيذ البرمجي.
+هذه الوثيقة هي المرجع الهندسي الموحد الناتج عن تحليل ومراجعة كل من [PRD.md](PRD.md) و [REQUIREMENTS.md](REQUIREMENTS.md)، وتُعد نقطة التحقق قبل بدء التنفيذ البرمجي.
 
 ---
 

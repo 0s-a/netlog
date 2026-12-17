@@ -11,7 +11,11 @@
 - **`netlogd`**: A background daemon using **eBPF CO-RE** (`fentry`/`fexit` on kernel socket hooks) and **SQLite (`WAL`)** to aggregate per-app traffic in memory and flush periodically to disk.
 - **`netlog`**: A fast CLI tool for querying daily, historical, and per-application usage with `Table`, `JSON`, and `CSV` output.
 
-> للمواصفات والوثائق باللغة العربية: [PRD.md](PRD.md) · [REQUIREMENTS.md](REQUIREMENTS.md) · [SPEC.md](SPEC.md)
+> **Language / اللغة:** **English** | [العربية](README.ar.md)
+>
+> **Documentation (`docs/`):**
+> - English: [PRD](docs/en/PRD.md) · [Requirements](docs/en/REQUIREMENTS.md) · [Spec](docs/en/SPEC.md) · [Roadmap](docs/en/ROADMAP.md) · [Changelog](CHANGELOG.md)
+> - العربية: [PRD](docs/ar/PRD.md) · [المتطلبات](docs/ar/REQUIREMENTS.md) · [المواصفة](docs/ar/SPEC.md) · [خارطة الطريق](docs/ar/ROADMAP.md) · [سجل التغييرات](CHANGELOG.ar.md)
 
 ```text
 $ netlog today
@@ -165,17 +169,16 @@ group_apps = true          # group multi-process helpers (e.g. Firefox/Chrome) u
 netlog/
 ├── bpf/              # eBPF C program (netlog.bpf.c), vmlinux.h, bpf2go & integration tests
 ├── cmd/
-│   ├── netlog/       # CLI entrypoint and subcommands (today, report, app, live/top, status, doctor, completion)
-│   └── netlogd/      # Daemon entrypoint, flush/retention loop, UDS IPC, graceful shutdown
+│   ├── netlog/       # CLI entrypoint, subcommands, live TUI & raw-mode input
+│   └── netlogd/      # Daemon entrypoint, flush/retention loop, UDS IPC, sd_notify
+├── docs/             # Bilingual documentation (en/ and ar/: PRD, Requirements, Spec, Roadmap, tasks/)
 ├── internal/
 │   ├── collector/    # eBPF loader, batch drain, /proc/<tgid>/exe & interface resolvers
 │   ├── config/       # TOML config loader & validator
-│   ├── filter/       # IPv4/IPv6 loopback & LAN prefix matching
 │   ├── ipc/          # HTTP-over-UDS server & client (/status, /live)
 │   ├── report/       # Period calculations, SQLite queries, Table/JSON/CSV formatters
 │   └── storage/      # CGO-free SQLite WAL store, migrations, daily rollups, retention
-├── packaging/        # systemd unit, sysusers, tmpfiles, example config
-└── tasks/            # Implementation plan, task breakdown, and environment setup docs
+└── packaging/        # systemd unit, sysusers, tmpfiles, nfpm.yaml, install & pkg scripts
 ```
 
 ---
